@@ -46,7 +46,8 @@ python3.11 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11, 5) else "Py
 python3.11 -m venv venv
 source venv/bin/activate
 
-# Install dependencies
+# Fresh environment only: pre-stage the reviewed wheel in WHEEL_DIR.
+venv/bin/python3 -I scripts/install_r12_wheel.py "$WHEEL_DIR/soupsieve-4.1.3-py3-none-any.whl"
 pip install -r requirements.txt
 
 # Setup environment variables
@@ -280,7 +281,29 @@ cd /home/dailyai/dailyaiwire.news
 ./deploy_to_vps.sh --ref origin/main
 ```
 
-This defaults to a web-only deploy. If fetcher-related code changed and you intentionally want the fetcher restarted too:
+**R12 exception for an existing VPS:** Do not use the installed pre-R12 deploy
+script, a workflow checked out at an older ref, or a full requirements install
+for this change. Before the maintenance window, stage the reviewed installer
+from the exact release outside the live checkout and both wheels listed in
+`DECISIONS.md`. Confirm interpreter compatibility, ownership, the running
+version and ingestion state. With ingestion paused and the rollback wheel
+available, run as the venv owner:
+
+```bash
+venv/bin/python3 -I "$RELEASE/scripts/install_r12_wheel.py" "$WHEEL_DIR/soupsieve-4.1.3-py3-none-any.whl"
+venv/bin/python3 -I "$RELEASE/scripts/install_r12_wheel.py" --check
+```
+
+For a package-only rollout do not run the generic deploy. Reload only affected
+processes and verify their health and first ingestion cycle. For a subsequent
+code rollout use the reviewed deploy script: it checks pip's installed wheel
+provenance and skips the full installer on an R12-only dependency diff.
+If rollback is needed, pause ingestion, run the same installer with the verified
+`soupsieve-2.9-py3-none-any.whl`, and keep untrusted ingestion paused. Do not
+deploy an older requirements file as a substitute: its pin is not the observed
+VPS rollback version.
+
+The generic script defaults to a web-only deploy. If fetcher-related code changed and you intentionally want the fetcher restarted too:
 
 ```bash
 ./deploy_to_vps.sh --ref origin/main --with-fetcher

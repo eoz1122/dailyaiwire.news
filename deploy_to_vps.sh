@@ -181,6 +181,22 @@ run git fetch --prune "$REMOTE"
 TARGET_SHA="$(git rev-parse --verify "${TARGET_REF}^{commit}")" || fail "Cannot resolve target ref: $TARGET_REF"
 log "Target ref resolved to $TARGET_SHA"
 
+SYNC_REQUIREMENTS=1
+previous_reqs="$(git show "$PREVIOUS_SHA:requirements.txt")"
+target_reqs="$(git show "$TARGET_SHA:requirements.txt")"
+if grep -Fxq 'soupsieve==4.1.3' <<< "$target_reqs"; then
+    if ! git show "$TARGET_SHA:scripts/install_r12_wheel.py" | venv/bin/python3 -I - --check; then
+        fail "Install the verified R12 wheel using the scoped runbook before deploying."
+    fi
+    if [[ "$(sed '/^soupsieve==/d' <<< "$previous_reqs")" == "$(sed '/^soupsieve==/d' <<< "$target_reqs")" ]]; then
+        SYNC_REQUIREMENTS=0
+    elif ! grep -Fxq 'soupsieve==4.1.3' <<< "$previous_reqs"; then
+        fail "Mixed dependency rollout: split R12 from the other requirements changes."
+    fi
+elif grep -Fxq 'soupsieve==4.1.3' <<< "$previous_reqs"; then
+    fail "Leaving the R12 pin requires a separate scoped dependency rollout; see DEPLOYMENT.md."
+fi
+
 if [[ "$CURRENT_BRANCH" != "main" ]]; then
     run git checkout main
 fi
@@ -202,7 +218,9 @@ else
     log "Repository already at target SHA"
 fi
 
-run bash -lc 'source venv/bin/activate && pip install --disable-pip-version-check -r requirements.txt --quiet'
+if [[ "$SYNC_REQUIREMENTS" -eq 1 ]]; then
+    run bash -lc 'source venv/bin/activate && pip install --disable-pip-version-check -r requirements.txt --quiet'
+fi
 
 run_systemctl restart "$WEB_SERVICE"
 

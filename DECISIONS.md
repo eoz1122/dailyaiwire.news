@@ -1,6 +1,15 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-01T00:38:29+01:00 - Require verified wheel provenance for R12 deploys
+
+Install the single reviewed local artifact in the target venv with dependency
+resolution and indexes disabled. Check both the wheel before installation and
+pip's recorded archive digest afterwards. The updated deploy script refuses an
+unprepared runtime before checkout and avoids a full dependency install for the
+R12 transition. Rollback uses the observed 2.9 wheel with ingestion paused, not
+the older Git pin. See the R12 procedure in `DEPLOYMENT.md`.
+
 ## 2026-12-01T00:24:20+01:00 - Pin Soup Sieve 4.1.3 for parser advisories (R12)
 
 Use Soup Sieve 4.1.3 with the existing Beautiful Soup 4.14.3 pin. The four
