@@ -24,7 +24,7 @@ ssh dailyai@72.62.95.46
 # Update system
 apt update && apt upgrade -y
 
-# Install Python 3.11 and dependencies
+# Install Python 3.11 (patch level 3.11.5 or later) and dependencies
 apt install python3.11 python3.11-venv python3-pip nginx supervisor git -y
 
 # Create app user
@@ -41,7 +41,8 @@ cd /home/dailyai
 git clone https://github.com/eoz1122/dailyaiwire.news.git
 cd dailyaiwire.news
 
-# Create virtual environment
+# Confirm the interpreter meets the parser dependency's minimum, then create the virtual environment
+python3.11 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11, 5) else "Python 3.11.5 or newer required")' && \
 python3.11 -m venv venv
 source venv/bin/activate
 

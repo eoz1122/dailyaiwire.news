@@ -1,6 +1,23 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-01T00:24:20+01:00 - Pin Soup Sieve 4.1.3 for parser advisories (R12)
+
+Use Soup Sieve 4.1.3 with the existing Beautiful Soup 4.14.3 pin. The four
+advisories reported for the fetcher's 2.9 release have fixes through 4.0.
+4.1.3 requires Python 3.11.5 or newer. This decision changes no other package.
+
+For a scoped rollout, verify the SHA-256 of the pure-Python wheel before
+installing it offline with no dependency resolution. Do not deploy the full
+requirements file over a drifted environment. The expected PyPI wheel hashes:
+
+- 4.1.3: `7a390d1a57d1ab7bb228531e9b8a750a5ebf87db774e0ef6faeeac057d22a5bf`
+- 2.9: `a2b2c76d67df2382d245409fd71e321a571717e58463efa32ace87dcadac2c12`
+
+2.9 is the previously observed VPS version, not a security fix. If a
+compatibility regression requires rollback, pause affected ingestion before
+restoring that wheel and keep untrusted input off the affected path.
+
 Architectural decision log for the Daily AI Wire News project. Every entry includes an ISO 8601 timestamp per §6 of the AI Directives.
 
 ---

@@ -18,7 +18,7 @@ An automated AI news aggregation platform powered by Google Gemini. Aggregates, 
 
 ### Prerequisites
 
-- Python 3.11+
+- Python 3.11.5 or later
 - Google Gemini API key
 
 ### Installation
