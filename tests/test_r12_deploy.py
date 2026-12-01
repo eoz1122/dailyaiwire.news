@@ -65,3 +65,37 @@ def test_scoped_deploy_never_runs_full_pip(tmp_path, prepared):
         assert "verified R12 wheel" in result.stderr
         assert git("rev-parse", "HEAD") == previous
     assert "pip install" not in result.stdout
+
+
+@pytest.mark.parametrize("staged", [False, True], ids=["working-tree", "index"])
+def test_deploy_preserves_tracked_production_edits(tmp_path, staged):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path)
+
+    git("init", "-q", "-b", "main")
+    req = tmp_path / "requirements.txt"
+    req.write_bytes(b"soupsieve==2.8.1\n")
+    git("add", "requirements.txt")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "production baseline")
+    req.write_bytes(PIN.encode())
+    if staged:
+        git("add", "requirements.txt")
+    head, index = git("rev-parse", "HEAD"), git("show", ":requirements.txt")
+
+    sentinel = tmp_path / "unexpected-control-call"
+    probe = tmp_path / "control"
+    probe.write_text('#!/bin/sh\n: > "$SENTINEL"\nexit 1\n')
+    probe.chmod(0o755)
+    result = subprocess.run(
+        ["bash", ROOT / "deploy_to_vps.sh", "--app-dir", tmp_path, "--with-fetcher",
+         "--allow-reset", "--ref", "HEAD"],
+        env=dict(os.environ, REMOTE=".", SYSTEMCTL_BIN=str(probe), SUDO_BIN=str(probe),
+                 SUPERVISORCTL_BIN=str(probe), SENTINEL=str(sentinel)),
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and "Tracked local changes detected" in result.stderr
+    assert not sentinel.exists() and not (tmp_path / ".git/FETCH_HEAD").exists()
+    assert "pip install" not in result.stdout
+    assert req.read_bytes() == PIN.encode() and git("show", ":requirements.txt") == index
+    assert git("rev-parse", "HEAD") == head
