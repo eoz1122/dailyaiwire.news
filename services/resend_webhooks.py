@@ -7,6 +7,7 @@ from typing import Any, Mapping
 from svix.webhooks import Webhook
 
 from db import get_db_connection
+from services.newsletter_schema import ensure_delivery_table
 from services.subscribers import ensure_subscribers_schema, record_subscriber_event
 
 
@@ -37,26 +38,18 @@ SUPPRESSING_STATUSES = {"BOUNCED", "COMPLAINED", "SUPPRESSED"}
 
 def ensure_resend_webhook_schema(conn: sqlite3.Connection) -> None:
     """Add provider state fields without storing complete webhook payloads."""
+    if not conn.in_transaction:
+        # Serialize column discovery and ALTERs across workers on a fresh or restored DB.
+        conn.execute("BEGIN IMMEDIATE")
     ensure_subscribers_schema(conn)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS newsletter_deliveries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            newsletter_id INTEGER,
-            recipient_email TEXT,
-            status TEXT,
-            tracking_token TEXT,
-            opened_at TIMESTAMP,
-            resend_message_id TEXT,
-            provider_response TEXT
-        )
-        """
-    )
+    ensure_delivery_table(conn)
     delivery_columns = {
         row["name"] if hasattr(row, "keys") else row[1]
         for row in conn.execute("PRAGMA table_info(newsletter_deliveries)").fetchall()
     }
     migrations = {
+        "email_provider": "ALTER TABLE newsletter_deliveries ADD COLUMN email_provider TEXT",
+        "provider_message_id": "ALTER TABLE newsletter_deliveries ADD COLUMN provider_message_id TEXT",
         "sent_at": "ALTER TABLE newsletter_deliveries ADD COLUMN sent_at TIMESTAMP",
         "delivered_at": "ALTER TABLE newsletter_deliveries ADD COLUMN delivered_at TIMESTAMP",
         "delayed_at": "ALTER TABLE newsletter_deliveries ADD COLUMN delayed_at TIMESTAMP",
@@ -105,6 +98,8 @@ def ensure_resend_webhook_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS newsletter_provider_events (
             event_id TEXT PRIMARY KEY,
             event_type TEXT NOT NULL,
+            email_provider TEXT,
+            provider_message_id TEXT,
             resend_message_id TEXT,
             matched_delivery_id INTEGER,
             processing_result TEXT NOT NULL,
@@ -117,6 +112,12 @@ def ensure_resend_webhook_schema(conn: sqlite3.Connection) -> None:
         row["name"] if hasattr(row, "keys") else row[1]
         for row in conn.execute("PRAGMA table_info(newsletter_provider_events)").fetchall()
     }
+    for column, ddl in {
+        "email_provider": "ALTER TABLE newsletter_provider_events ADD COLUMN email_provider TEXT",
+        "provider_message_id": "ALTER TABLE newsletter_provider_events ADD COLUMN provider_message_id TEXT",
+    }.items():
+        if column not in provider_event_columns:
+            conn.execute(ddl)
     if "matched_confirmation_delivery_id" not in provider_event_columns:
         conn.execute(
             """
@@ -129,6 +130,8 @@ def ensure_resend_webhook_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS confirmation_deliveries (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             subscriber_id INTEGER NOT NULL,
+            email_provider TEXT,
+            provider_message_id TEXT,
             resend_message_id TEXT,
             status TEXT NOT NULL DEFAULT 'ACCEPTED',
             placement TEXT,
@@ -149,6 +152,19 @@ def ensure_resend_webhook_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    from services.confirmation_receipts import ensure_generation_scope
+    ensure_generation_scope(conn)
+    confirmation_columns = {
+        row["name"] if hasattr(row, "keys") else row[1]
+        for row in conn.execute("PRAGMA table_info(confirmation_deliveries)").fetchall()
+    }
+    for column, ddl in {
+        "email_provider": "ALTER TABLE confirmation_deliveries ADD COLUMN email_provider TEXT",
+        "provider_message_id": "ALTER TABLE confirmation_deliveries ADD COLUMN provider_message_id TEXT",
+    }.items():
+        if column not in confirmation_columns:
+            conn.execute(ddl)
+
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_newsletter_delivery_resend_message
@@ -157,9 +173,22 @@ def ensure_resend_webhook_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         """
+        CREATE INDEX IF NOT EXISTS idx_newsletter_delivery_provider_message
+        ON newsletter_deliveries (email_provider, provider_message_id)
+        """
+    )
+    conn.execute(
+        """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_confirmation_delivery_resend_message
         ON confirmation_deliveries (resend_message_id)
         WHERE resend_message_id IS NOT NULL
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_confirmation_delivery_provider_message
+        ON confirmation_deliveries (email_provider, provider_message_id)
+        WHERE provider_message_id IS NOT NULL
         """
     )
     conn.execute(
@@ -175,18 +204,31 @@ def record_confirmation_delivery(
     conn: sqlite3.Connection,
     *,
     subscriber_id: int,
-    resend_message_id: str | None,
-    placement: str,
+    resend_message_id: str | None = None,
+    provider_message_id: str | None = None,
+    email_provider: str = "resend",
+    placement: str = "unknown",
+    token_hash: str | None = None,
+    ensure_schema: bool = True,
 ) -> None:
     """Persist provider acceptance without storing recipient or payload copies."""
-    ensure_resend_webhook_schema(conn)
+    if ensure_schema:
+        ensure_resend_webhook_schema(conn)
     conn.execute(
         """
         INSERT INTO confirmation_deliveries (
-            subscriber_id, resend_message_id, status, placement
-        ) VALUES (?, ?, 'ACCEPTED', ?)
+            subscriber_id, email_provider, provider_message_id,
+            resend_message_id, status, placement, token_hash
+        ) VALUES (?, ?, ?, ?, 'ACCEPTED', ?, ?)
         """,
-        (subscriber_id, resend_message_id or None, placement),
+        (
+            subscriber_id,
+            email_provider,
+            provider_message_id or resend_message_id or None,
+            resend_message_id if email_provider == "resend" else None,
+            placement,
+            token_hash,
+        ),
     )
 
 
@@ -429,11 +471,17 @@ def process_resend_event(event_id: str, payload: Mapping[str, Any]) -> dict[str,
         inserted = conn.execute(
             """
             INSERT OR IGNORE INTO newsletter_provider_events (
-                event_id, event_type, resend_message_id, processing_result,
-                event_created_at
-            ) VALUES (?, ?, ?, 'RECEIVED', ?)
+                event_id, event_type, email_provider, provider_message_id,
+                resend_message_id, processing_result, event_created_at
+            ) VALUES (?, ?, 'resend', ?, ?, 'RECEIVED', ?)
             """,
-            (event_id[:255], event_type, resend_message_id or None, event_time),
+            (
+                event_id[:255],
+                event_type,
+                resend_message_id or None,
+                resend_message_id or None,
+                event_time,
+            ),
         )
         if inserted.rowcount == 0:
             conn.rollback()

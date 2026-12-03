@@ -1,8 +1,12 @@
 <input type="hidden" name="form_loaded_at" value="{{ subscribe_form_loaded_at }}">
-<input type="hidden" name="subscribe_source_path" value="{{ request.full_path if request.query_string else request.path }}">
+<input type="hidden" name="subscribe_source_path" value="{{ subscribe_source_path|default(request.full_path if request.query_string else request.path) }}">
 <input type="hidden" name="subscribe_placement" value="{{ subscribe_placement|default('unknown', true) }}">
-<input type="hidden" name="subscribe_referrer" value="{{ request.referrer|default('', true) }}">
+<input type="hidden" name="subscribe_referrer" value="{{ subscribe_referrer|default(request.referrer|default('', true)) }}">
 <div aria-hidden="true" style="position:absolute;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden;">
     <label for="{{ guard_id|default('newsletter-website') }}">Website</label>
     <input type="url" id="{{ guard_id|default('newsletter-website') }}" name="newsletter_website" tabindex="-1" autocomplete="off">
 </div>
+{% if subscribe_turnstile_enabled %}
+<div data-subscribe-turnstile data-sitekey="{{ subscribe_turnstile_site_key }}" class="my-3"></div>
+<noscript><p>Please enable JavaScript to complete the signup security check.</p></noscript>
+{% endif %}

@@ -457,6 +457,7 @@ def test_successful_resend_api_response_is_recorded_as_accepted(monkeypatch):
             return {"id": "email_123"}
 
     monkeypatch.setattr(newsletter_sender, "DB_PATH", db_module.DB_PATH)
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     monkeypatch.setattr(newsletter_sender.requests, "post", lambda *_args, **_kwargs: DummyResponse())

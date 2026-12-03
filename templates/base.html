@@ -794,6 +794,8 @@
         </div>
     </div>
 
+    {% if subscribe_turnstile_enabled %}<script src="/static/subscribe-turnstile.js?v=1" defer></script>{% endif %}
+    <script src="/static/subscribe-form.js?v=3" defer></script>
     <script nonce="{{ csp_nonce() }}">
         document.addEventListener('DOMContentLoaded', () => {
             const trackedForms = new WeakSet();
@@ -876,6 +878,8 @@
 
             // Skip on touch devices (no mouseleave to detect)
             const isTouch = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+            // Do not cover the signup form readers encounter as they scroll an article.
+            const allowMobileScrollPopup = {{ (request.endpoint != 'public.article') | tojson }};
 
             let shown = false;
             const pageEnteredAt = Date.now();
@@ -980,8 +984,7 @@
                         showModal();
                     }
                 });
-            } else {
-                // Mobile fallback: scroll-based trigger (fired once, after 60% page scroll)
+            } else if (allowMobileScrollPopup) {
                 let mobileFired = false;
                 window.addEventListener('scroll', () => {
                     if (mobileFired) return;

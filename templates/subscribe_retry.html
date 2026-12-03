@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex, follow">
+    <title>Try Signup Again | DailyAIWire</title>
+    <link rel="stylesheet" href="/static/css/tailwind.min.css">
+    {% if subscribe_turnstile_enabled %}<script src="/static/subscribe-turnstile.js?v=1" defer></script>{% endif %}
+    <script src="/static/subscribe-form.js?v=3" defer></script>
+</head>
+<body class="bg-gray-50 text-gray-900">
+    <main class="max-w-sm mx-auto p-6 py-20">
+        <a href="/" class="font-bold text-blue-600">DailyAIWire</a>
+        <h1 class="text-3xl font-black mt-8 mb-6">Please try your signup again</h1>
+        <p role="alert" class="mb-6">{{ signup_error }}</p>
+        <form action="/subscribe" method="POST" class="space-y-4">
+            <input type="hidden" name="csrf_token" value="{{ csrf_value }}">
+            {% set guard_id = 'retry-website' %}
+            {% include 'partials/subscribe_guard_fields.html' %}
+            <label for="retry-email" class="block font-bold">Email address</label>
+            <input id="retry-email" type="email" name="email" required autocomplete="email"
+                value="{{ signup_email }}" class="w-full rounded-xl border border-gray-200 p-4 bg-white">
+            <button type="submit" class="w-full rounded-xl bg-blue-600 text-white font-bold p-4">Try signup again</button>
+        </form>
+        <p class="mt-6 text-sm">You will still need to confirm your email before receiving the newsletter.</p>
+    </main>
+</body>
+</html>

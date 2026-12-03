@@ -446,8 +446,8 @@ def add_security_headers(response):
         "base-uri 'self'; "
         "object-src 'none'; "
         "frame-ancestors 'none'; "
-        "script-src 'self' https://unpkg.com https://*.googletagmanager.com https://*.google.com https://*.googleapis.com https://*.google-analytics.com https://*.cloudflareinsights.com; "
-        f"script-src-elem 'self' 'nonce-{nonce}' https://unpkg.com https://*.googletagmanager.com https://*.google.com https://*.googleapis.com https://*.google-analytics.com https://*.cloudflareinsights.com; "
+        "script-src 'self' https://challenges.cloudflare.com https://unpkg.com https://*.googletagmanager.com https://*.google.com https://*.googleapis.com https://*.google-analytics.com https://*.cloudflareinsights.com; "
+        f"script-src-elem 'self' 'nonce-{nonce}' https://challenges.cloudflare.com https://unpkg.com https://*.googletagmanager.com https://*.google.com https://*.googleapis.com https://*.google-analytics.com https://*.cloudflareinsights.com; "
         "script-src-attr 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com data:; "
@@ -507,6 +507,7 @@ from routes.admin_indexing import admin_indexing_bp
 from routes.admin_emergency import admin_emergency_bp, is_emergency_mode
 from routes.signal import signal_bp
 from routes.podcast import podcast_bp
+from routes.subscription_forms import subscription_forms_bp
 
 app.register_blueprint(auth_bp)
 app.register_blueprint(public_bp)
@@ -522,6 +523,7 @@ app.register_blueprint(admin_indexing_bp)
 app.register_blueprint(admin_emergency_bp)
 app.register_blueprint(signal_bp)
 app.register_blueprint(podcast_bp)
+app.register_blueprint(subscription_forms_bp)
 
 
 # --- Error Handlers ---

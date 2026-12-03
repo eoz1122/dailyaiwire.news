@@ -10,14 +10,16 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from flask import Blueprint, render_template, abort, request, redirect, url_for, flash, make_response, send_from_directory
+from flask import Blueprint, render_template, abort, request, redirect, url_for, flash, make_response, send_from_directory, current_app
 from flask_login import current_user
 
 from extensions import limiter
-from db import get_db_connection
+from db import get_db_connection, is_database_busy
 from services.article_redirects import find_article_redirect
+from services.confirmation_receipts import ensure_generation_scope
 from services.editorials import get_db_blog_posts
 from services.indexing_promotions import fetch_promoted_articles, is_article_promoted
+from services.mail_admission import require_mail_admission
 from services.resend_webhooks import ensure_resend_webhook_schema
 from services.traffic_quality import is_likely_bot
 from services.subscribers import (
@@ -30,6 +32,7 @@ from services.subscribers import (
     normalize_subscribe_placement,
     record_subscriber_event,
 )
+from services.subscription_recovery import create_retry_confirmation_token, resolve_confirmation_hash
 import logging
 import os
 
@@ -246,8 +249,8 @@ def _send_subscription_confirmation(
     email: str,
     confirmation_token: str,
     placement: str,
-) -> bool:
-    from newsletter_sender import send_confirmation_email
+) -> bool | str:
+    from newsletter_sender import EMAIL_PROVIDER, send_confirmation_email
 
     try:
         confirmation_url = url_for(
@@ -256,11 +259,25 @@ def _send_subscription_confirmation(
             _external=True,
             _scheme="https",
         )
+        token_hash = resolve_confirmation_hash(confirmation_token, current_app.secret_key)
+        if not token_hash:
+            raise ValueError("Invalid confirmation generation")
+        queue_options = {}
+        if EMAIL_PROVIDER == "brevo" and os.getenv("CONFIRMATION_QUEUE_ENABLED") == "1":
+            queue_options["queue_context"] = (
+                conn, subscriber_id, placement,
+                token_hash,
+            )
         send_result = send_confirmation_email(
             email,
             confirmation_url,
             include_result=True,
+            **queue_options,
         )
+        if isinstance(send_result, dict) and send_result.get("signup_status") in {
+            "queued", "pending", "delivery_issue"
+        }:
+            return send_result["signup_status"]
         if isinstance(send_result, dict):
             accepted = bool(send_result.get("accepted"))
             message_id = str(send_result.get("message_id") or "")[:255] or None
@@ -280,6 +297,9 @@ def _send_subscription_confirmation(
                 conn,
                 subscriber_id=subscriber_id,
                 resend_message_id=message_id,
+                provider_message_id=message_id,
+                email_provider=EMAIL_PROVIDER,
+                token_hash=token_hash,
                 placement=placement,
             )
         except Exception:
@@ -288,14 +308,20 @@ def _send_subscription_confirmation(
                 "Confirmation email accepted but delivery tracking could not be persisted"
             )
 
-    _record_subscriber_event(
-        conn,
-        email=email,
-        event_type="confirmation_sent" if accepted else "confirmation_failed",
-        reason="provider_accepted" if accepted else "provider_request_failed",
-        placement=placement,
-    )
-    conn.commit()
+    try:
+        _record_subscriber_event(
+            conn,
+            email=email,
+            event_type="confirmation_sent" if accepted else "confirmation_failed",
+            reason="provider_accepted" if accepted else "provider_request_failed",
+            placement=placement,
+        )
+        conn.commit()
+    except sqlite3.OperationalError as exc:
+        conn.rollback()
+        if not is_database_busy(exc):
+            raise
+        logger.warning("Confirmation outcome audit unavailable: database busy; provider_accepted=%s", accepted)
     return accepted
 
 
@@ -309,6 +335,7 @@ def _is_subscribe_source_cooled_down(conn) -> tuple[bool, str]:
         SELECT 1
         FROM subscriber_events
         WHERE event_type = 'blocked'
+          AND COALESCE(reason, '') <> 'submitted_too_fast'
           AND ip_hash = ?
           AND user_agent = ?
           AND datetime(created_at) >= datetime('now', ?)
@@ -344,6 +371,9 @@ def _is_subscribe_submission_suspicious():
         loaded_at = float(raw_loaded_at)
     except (TypeError, ValueError):
         return True, "missing_form_loaded_at"
+
+    if not math.isfinite(loaded_at) or loaded_at <= 0:
+        return True, "invalid_form_loaded_at"
 
     if time.time() - loaded_at < SUBSCRIBE_MIN_SECONDS:
         return True, "submitted_too_fast"
@@ -819,13 +849,15 @@ def thank_you_page():
 
 @public_bp.route('/subscribe', methods=['GET', 'POST'])
 @limiter.limit("5 per minute", methods=["POST"])
+@require_mail_admission
 def subscribe():
     import sqlite3
 
     if request.method == 'POST':
         email = normalize_email(request.form.get('email'))
-        conn = get_db_connection()
+        conn = None
         try:
+            conn = get_db_connection()
             ensure_subscribers_schema(conn)
 
             cooled_down, cooldown_reason = _is_subscribe_source_cooled_down(conn)
@@ -835,6 +867,11 @@ def subscribe():
 
             suspicious, reason = _is_subscribe_submission_suspicious()
             if suspicious:
+                if reason == "submitted_too_fast":
+                    _record_subscriber_event(conn, email=email, event_type="blocked", reason=reason)
+                    conn.commit()
+                    from routes.subscription_forms import subscription_timing_response
+                    return subscription_timing_response()
                 _record_subscriber_event(conn, email=email, event_type="blocked", reason=reason)
                 conn.commit()
                 logger.warning("Blocked suspicious subscribe submission: %s", reason)
@@ -845,6 +882,18 @@ def subscribe():
                 conn.commit()
                 return redirect(url_for('public.thank_you_page', status='review'))
 
+            from services.subscription_turnstile import verify_signup_challenge
+            verified, verification_reason, verification_status = verify_signup_challenge(
+                request.form.get('cf-turnstile-response', ''),
+            )
+            if not verified:
+                _record_subscriber_event(
+                    conn, email='', event_type='validation_failed', reason=verification_reason,
+                )
+                conn.commit()
+                from routes.subscription_forms import subscription_verification_response
+                return subscription_verification_response(verification_status)
+
             placement = _normalize_subscribe_placement(
                 request.form.get("subscribe_placement", "")
             )
@@ -852,7 +901,7 @@ def subscribe():
 
             existing = conn.execute(
                 '''
-                SELECT id, status
+                SELECT id, status, confirmation_token_hash
                 FROM subscribers
                 WHERE lower(email) = lower(?)
                 LIMIT 1
@@ -861,15 +910,18 @@ def subscribe():
             ).fetchone()
             if existing:
                 if existing["status"] == "PENDING":
-                    confirmation_token, confirmation_hash = create_confirmation_token()
-                    conn.execute(
-                        '''
-                        UPDATE subscribers
-                        SET confirmation_token_hash = ?
-                        WHERE id = ?
-                        ''',
-                        (confirmation_hash, existing["id"]),
-                    )
+                    # A queued original email must remain usable after a resend.
+                    if existing["confirmation_token_hash"]:
+                        confirmation_token = create_retry_confirmation_token(
+                            existing["confirmation_token_hash"], current_app.secret_key,
+                        )
+                    else:
+                        ensure_generation_scope(conn)
+                        confirmation_token, confirmation_hash = create_confirmation_token()
+                        conn.execute(
+                            "UPDATE subscribers SET confirmation_token_hash = ? WHERE id = ? AND status = 'PENDING'",
+                            (confirmation_hash, existing["id"]),
+                        )
                     conn.commit()
                     accepted = _send_subscription_confirmation(
                         conn,
@@ -878,7 +930,7 @@ def subscribe():
                         confirmation_token=confirmation_token,
                         placement=placement,
                     )
-                    status = "pending" if accepted else "delivery_issue"
+                    status = accepted if isinstance(accepted, str) else ("pending" if accepted else "delivery_issue")
                     return redirect(url_for('public.thank_you_page', status=status))
 
                 conn.commit()
@@ -937,13 +989,22 @@ def subscribe():
                 confirmation_token=confirmation_token,
                 placement=placement,
             )
-            status = "pending" if accepted else "delivery_issue"
+            status = accepted if isinstance(accepted, str) else ("pending" if accepted else "delivery_issue")
             return redirect(url_for('public.thank_you_page', status=status))
         except sqlite3.IntegrityError:
             flash('You are already subscribed. Welcome back!')
             return redirect(url_for('public.thank_you_page', status='existing'))
+        except sqlite3.OperationalError as exc:
+            if conn is not None:
+                conn.rollback()
+            if not is_database_busy(exc):
+                raise
+            logger.warning("Signup temporarily unavailable: database busy")
+            from routes.subscription_forms import subscription_busy_response
+            return subscription_busy_response()
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
     latest_issue = None
     conn = get_db_connection()
     try:
@@ -972,7 +1033,9 @@ def confirm_subscription(token):
     conn = get_db_connection()
     try:
         ensure_subscribers_schema(conn)
-        token_hash = confirmation_token_hash(token)
+        token_hash = resolve_confirmation_hash(token, current_app.secret_key)
+        if token_hash is None:
+            return redirect(url_for('public.thank_you_page', status='invalid'))
         subscriber = conn.execute(
             '''
             SELECT id, email, signup_placement
@@ -986,16 +1049,19 @@ def confirm_subscription(token):
         if not subscriber:
             return redirect(url_for('public.thank_you_page', status='invalid'))
 
-        conn.execute(
+        activated = conn.execute(
             '''
             UPDATE subscribers
             SET status = 'ACTIVE',
                 confirmed_at = CURRENT_TIMESTAMP,
                 confirmation_token_hash = NULL
-            WHERE id = ?
+            WHERE id = ? AND status = 'PENDING' AND confirmation_token_hash = ?
             ''',
-            (subscriber["id"],),
+            (subscriber["id"], token_hash),
         )
+        if activated.rowcount != 1:
+            conn.rollback()
+            return redirect(url_for('public.thank_you_page', status='invalid'))
         _record_subscriber_event(
             conn,
             email=subscriber["email"],

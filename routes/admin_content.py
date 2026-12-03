@@ -5,13 +5,15 @@ Newsletters, editorials, social queue, audio/video generation, subscribers.
 import os
 import json
 import re
+import sqlite3
 from datetime import datetime
 
 from flask import Blueprint, render_template, request, redirect, url_for, flash, abort, jsonify
-from flask_login import login_required
+from flask_login import current_user, login_required
 
 from db import get_db_connection
 from budget_tracker import BudgetTracker
+from services.mail_admission import require_mail_admission
 from services.resend_webhooks import (
     RESEND_WEBHOOK_TRACKING_STARTED_AT,
     ensure_resend_webhook_schema,
@@ -147,6 +149,7 @@ def expire_pending_subscribers():
 
 @admin_content_bp.route('/admin/subscribers/reconfirm-suspicious', methods=['POST'])
 @login_required
+@require_mail_admission
 def reconfirm_suspicious_subscribers():
     import newsletter_sender
 
@@ -225,10 +228,23 @@ def reconfirm_suspicious_subscribers():
 @admin_content_bp.route('/admin/subscribers/delete/<int:id>', methods=['POST'])
 @login_required
 def delete_subscriber(id):
-    conn = get_db_connection()
-    conn.execute('DELETE FROM subscribers WHERE id = ?', (id,))
-    conn.commit()
-    conn.close()
+    from services.subscriber_deletion import delete_subscriber_with_audit
+
+    admin_id = current_user.get_id()
+    if not admin_id:
+        abort(403)
+    conn = None
+    try:
+        conn = get_db_connection()
+        if not delete_subscriber_with_audit(conn, id, admin_id):
+            abort(404)
+    except sqlite3.DatabaseError as exc:
+        logger.error("Subscriber deletion failed: %s", type(exc).__name__)
+        return ("Subscriber was not deleted. Please try again.", 503,
+                {"Retry-After": "5", "Cache-Control": "no-store"})
+    finally:
+        if conn is not None:
+            conn.close()
     flash('Subscriber deleted successfully.')
     return redirect(url_for('admin_content.admin_subscribers'))
 
@@ -347,6 +363,7 @@ def admin_generate_newsletter():
 
 @admin_content_bp.route('/admin/newsletter/send/<int:id>', methods=['GET', 'POST'])
 @login_required
+@require_mail_admission
 def admin_send_newsletter(id):
     from newsletter_sender import (
         finalize_newsletter_send,
@@ -359,7 +376,7 @@ def admin_send_newsletter(id):
     if not summary:
         abort(404)
 
-    if request.method == 'GET':
+    if request.method != 'POST':
         return render_template('admin/newsletter_send_confirm.html', **summary)
 
     import threading
@@ -376,7 +393,7 @@ def admin_send_newsletter(id):
         )
         return redirect(url_for('admin_content.admin_send_newsletter', id=id))
 
-    if summary['remaining_count'] <= 0:
+    if summary['remaining_count'] <= 0 and not summary['stale_send']:
         flash("There are no remaining active recipients for this newsletter.", "warning")
         return redirect(url_for('admin_content.admin_send_newsletter', id=id))
 
@@ -413,6 +430,7 @@ def admin_send_newsletter(id):
 
 @admin_content_bp.route('/admin/newsletter/test/<int:id>', methods=['POST'])
 @login_required
+@require_mail_admission
 def admin_test_newsletter(id):
     from newsletter_sender import EMAIL_PATTERN, send_test_newsletter
 

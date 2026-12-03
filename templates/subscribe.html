@@ -68,12 +68,15 @@
             </div>
         </div>
 
+        {% if signup_error %}
+        <p role="alert" class="mb-6 p-4 rounded-xl bg-blue-50 text-gray-900">{{ signup_error }}</p>
+        {% endif %}
         <form action="/subscribe" method="POST" class="space-y-4 max-w-sm mx-auto">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
             {% set guard_id = 'subscribe-page-website' %}
-            {% set subscribe_placement = 'subscribe_page' %}
+            {% set subscribe_placement = signup_placement|default('subscribe_page', true) %}
             {% include 'partials/subscribe_guard_fields.html' %}
-            <input type="email" name="email" required placeholder="Enter your email" autocomplete="email"
+            <input type="email" name="email" required placeholder="Enter your email" autocomplete="email" value="{{ signup_email|default('', true) }}"
                 class="w-full px-6 py-4 bg-gray-50 border border-gray-200 rounded-xl text-gray-900 placeholder-gray-400 focus:ring-4 focus:ring-blue-100 focus:border-blue-500 outline-none transition-all text-center font-bold text-lg">
 
             <button type="submit"

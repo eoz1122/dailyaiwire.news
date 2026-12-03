@@ -28,6 +28,16 @@
         <p class="text-xl text-gray-600 mb-10 leading-relaxed font-medium">
             You are already inside the inner circle. Your feed is active.
         </p>
+        {% elif status == 'queued' %}
+        <h1 class="text-4xl md:text-5xl font-black text-gray-900 mb-6 tracking-tight leading-none font-['Outfit'] uppercase">
+            Signup<br><span class="text-blue-500">Saved</span>
+        </h1>
+        <div class="w-16 h-1 bg-gradient-to-r from-blue-500 to-green-400 mx-auto mb-8 rounded-full"></div>
+        <p class="text-xl text-gray-600 mb-10 leading-relaxed font-medium">
+            Your signup is saved. Your confirmation email is queued and should arrive shortly.
+            If the email service is slow, we will retry automatically. You do not need to submit again.
+            Check your inbox and spam folder, then use the link to confirm.
+        </p>
         {% elif status == 'pending' %}
         <h1
             class="text-4xl md:text-5xl font-black text-gray-900 mb-6 tracking-tight leading-none font-['Outfit'] uppercase">
@@ -50,7 +60,8 @@
         <div class="w-16 h-1 bg-gradient-to-r from-amber-500 to-blue-400 mx-auto mb-8 rounded-full"></div>
 
         <p class="text-xl text-gray-600 mb-10 leading-relaxed font-medium">
-            We could not send the confirmation email right now. Please try subscribing again in a few minutes.
+            Your signup is saved, but we could not confirm that the email was sent.
+            Check your inbox and spam folder. If it has not arrived, please contact us for help.
         </p>
         {% elif status == 'confirmed' %}
         <h1
@@ -103,8 +114,8 @@
                 {% if status == 'delivery_issue' %}
                 <li class="flex items-start gap-3">
                     <span class="text-amber-500 mt-0.5 font-bold">!</span>
-                    <span><strong class="text-gray-900">Try again:</strong> Return to the signup form to request a
-                        fresh confirmation link.</span>
+                    <span><strong class="text-gray-900">Need help?</strong> Use the Contact link below if the
+                        confirmation email does not arrive. Repeated submissions will not help a delivery outage.</span>
                 </li>
                 <li class="flex items-start gap-3">
                     <span class="text-green-500 mt-0.5 font-bold">✓</span>
@@ -133,9 +144,9 @@
 
         <div class="flex flex-col sm:flex-row gap-4 justify-center items-center">
             {% if status == 'delivery_issue' %}
-            <a href="/subscribe"
+            <a href="/contact"
                 class="px-8 py-4 bg-blue-600 text-white font-black uppercase tracking-widest text-xs rounded-full hover:bg-blue-700 transition-all">
-                Try Again
+                Contact Support
             </a>
             {% endif %}
             <a href="/"

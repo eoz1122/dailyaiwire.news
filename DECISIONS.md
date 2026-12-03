@@ -1,6 +1,21 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-04T00:11:40+01:00 - Reconcile the production Brevo mail flow in Git
+
+Use the live signup, confirmation worker, delivery callbacks and broadcast
+attempt ledger as the reference for a clean checkout. In shared routes and
+templates, carry only the mail-flow changes. Brevo is the default; explicit
+legacy Resend receipts and compatibility tests are retained, not used as an
+automatic fallback. Do not copy production settings or recipient records.
+
+With queued confirmations enabled, a scheduled worker must process the outbox.
+Provider acceptance is not activation: the recipient must use their confirmation
+link. A broadcast with an ambiguous send stays partial and requires review;
+do not clear its attempts to force a resend. The HTTP pause switch does not
+pause background workers. This branch is local reconciliation, not a rollout
+or a database migration. Discarding it has no effect on existing sends.
+
 ## 2026-12-01T00:38:29+01:00 - Require verified wheel provenance for R12 deploys
 
 Install the single reviewed local artifact in the target venv with dependency
