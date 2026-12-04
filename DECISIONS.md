@@ -1,6 +1,14 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-04T00:59:21+01:00 - Schedule signup confirmations independently of broadcasts
+
+Use a dedicated timer for the existing one-shot queue worker. Wait 15 seconds
+after each run finishes before starting another. This keeps confirmations moving
+without coupling signup to weekly broadcasts or running overlapping workers.
+Installing the files in Git does not enable them on a server. To roll back,
+pause new queued signups first, disable the timer, and retain the outbox.
+
 ## 2026-12-04T00:11:40+01:00 - Reconcile the production Brevo mail flow in Git
 
 Use the live signup, confirmation worker, delivery callbacks and broadcast
