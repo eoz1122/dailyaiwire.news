@@ -128,6 +128,7 @@ def test_test_send_does_not_change_status_or_create_delivery(client, monkeypatch
     _reset_newsletter_data()
     newsletter_id = _insert_newsletter()
     monkeypatch.setattr(newsletter_sender, "DB_PATH", db_module.DB_PATH)
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     captured = {}
@@ -239,6 +240,7 @@ def test_reserved_worker_aborts_if_confirmed_audience_changes(monkeypatch):
     _reset_newsletter_data()
     newsletter_id = _insert_newsletter()
     monkeypatch.setattr(newsletter_sender, "DB_PATH", db_module.DB_PATH)
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     network_calls = []
@@ -285,6 +287,8 @@ def test_private_gateway_sends_provider_idempotency_key(monkeypatch):
         captured["headers"] = headers
         return DummyResponse()
 
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
+    monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setattr(newsletter_sender.requests, "post", fake_post)
 
     newsletter_sender._post_private_email(

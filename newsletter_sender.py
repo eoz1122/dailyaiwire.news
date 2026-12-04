@@ -11,6 +11,9 @@ from datetime import datetime
 from dotenv import load_dotenv
 from markupsafe import escape
 from db import DB_PATH
+from services import newsletter_attempts
+from services.newsletter_schema import ensure_newsletter_tables
+from services.email_provider import DEFAULT_PROVIDER, provider_is_configured, send_email
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'))
@@ -18,6 +21,8 @@ load_dotenv(os.path.join(PROJECT_ROOT, '.env'))
 logger = logging.getLogger('newsletter')
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY")
+BREVO_API_KEY = os.getenv("BREVO_API_KEY")
+EMAIL_PROVIDER = os.getenv("DAILYAIWIRE_EMAIL_PROVIDER", DEFAULT_PROVIDER).strip().lower()
 SENDER_EMAIL = "briefing@dailyaiwire.news"  # Verified Domain Sender
 RESEND_API_URL = "https://api.resend.com/emails"
 RESEND_TIMEOUT_SECONDS = 10
@@ -56,11 +61,13 @@ def _newsletter_issue_context(newsletter_row):
 
 def ensure_newsletter_delivery_safety_schema(conn):
     """Add broadcast locking, audit fields, and recipient idempotency."""
+    ensure_newsletter_tables(conn)
     newsletter_columns = {
         row["name"] if hasattr(row, "keys") else row[1]
         for row in conn.execute("PRAGMA table_info(newsletters)").fetchall()
     }
     newsletter_migrations = {
+        "broadcast_generation": "ALTER TABLE newsletters ADD COLUMN broadcast_generation INTEGER NOT NULL DEFAULT 0",
         "broadcast_started_at": "ALTER TABLE newsletters ADD COLUMN broadcast_started_at TIMESTAMP",
         "broadcast_finished_at": "ALTER TABLE newsletters ADD COLUMN broadcast_finished_at TIMESTAMP",
         "last_send_error": "ALTER TABLE newsletters ADD COLUMN last_send_error TEXT",
@@ -70,27 +77,13 @@ def ensure_newsletter_delivery_safety_schema(conn):
             logger.info("MIGRATION: Adding newsletters.%s...", column)
             conn.execute(ddl)
 
-    delivery_columns = {
-        row["name"] if hasattr(row, "keys") else row[1]
-        for row in conn.execute("PRAGMA table_info(newsletter_deliveries)").fetchall()
-    }
-    delivery_migrations = {
-        "tracking_token": "ALTER TABLE newsletter_deliveries ADD COLUMN tracking_token TEXT",
-        "opened_at": "ALTER TABLE newsletter_deliveries ADD COLUMN opened_at TIMESTAMP",
-        "resend_message_id": "ALTER TABLE newsletter_deliveries ADD COLUMN resend_message_id TEXT",
-        "provider_response": "ALTER TABLE newsletter_deliveries ADD COLUMN provider_response TEXT",
-    }
-    for column, ddl in delivery_migrations.items():
-        if column not in delivery_columns:
-            logger.info("MIGRATION: Adding newsletter_deliveries.%s...", column)
-            conn.execute(ddl)
-
     conn.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_newsletter_delivery_recipient
         ON newsletter_deliveries (newsletter_id, recipient_email COLLATE NOCASE)
         """
     )
+    newsletter_attempts.ensure_schema(conn)
     from services.resend_webhooks import ensure_resend_webhook_schema
     ensure_resend_webhook_schema(conn)
     conn.commit()
@@ -111,14 +104,16 @@ def reserve_newsletter_send(newsletter_id):
             f"""
             UPDATE newsletters
             SET status = 'SENDING',
+                broadcast_generation = broadcast_generation + 1,
                 broadcast_started_at = CURRENT_TIMESTAMP,
                 broadcast_finished_at = NULL,
                 last_send_error = NULL
             WHERE id = ?
               AND (
-                    status IN ('DRAFT', 'PARTIAL', 'SCHEDULED')
+                    status IN ('DRAFT', 'SCHEDULED')
+                    OR (status = 'PARTIAL' AND broadcast_generation > 0)
                     OR (
-                        status = 'SENDING'
+                        status = 'SENDING' AND broadcast_generation > 0
                         AND datetime(broadcast_started_at) <= datetime('now', '-{NEWSLETTER_LOCK_TIMEOUT_HOURS} hours')
                     )
                   )
@@ -158,25 +153,27 @@ def get_newsletter_audience_summary(newsletter_id):
     try:
         ensure_newsletter_delivery_safety_schema(conn)
         newsletter = conn.execute(
-            "SELECT * FROM newsletters WHERE id = ?",
-            (newsletter_id,),
+            """SELECT *, (status = 'SENDING' AND broadcast_generation > 0 AND
+                   datetime(broadcast_started_at) <= datetime('now', ?)) AS stale_send
+               FROM newsletters WHERE id = ?""",
+            (f"-{NEWSLETTER_LOCK_TIMEOUT_HOURS} hours", newsletter_id),
         ).fetchone()
         if not newsletter:
             return None
 
         active_count = conn.execute(
-            "SELECT COUNT(*) FROM subscribers WHERE status = 'ACTIVE'"
+            "SELECT COUNT(DISTINCT email COLLATE NOCASE) FROM subscribers WHERE status = 'ACTIVE'"
         ).fetchone()[0]
         delivered_count = conn.execute(
             """
-            SELECT COUNT(*)
+            SELECT COUNT(DISTINCT s.email COLLATE NOCASE)
             FROM subscribers s
             WHERE s.status = 'ACTIVE'
               AND EXISTS (
                     SELECT 1
                     FROM newsletter_deliveries d
                     WHERE d.newsletter_id = ?
-                      AND lower(d.recipient_email) = lower(s.email)
+                      AND d.recipient_email = s.email COLLATE NOCASE
               )
             """,
             (newsletter_id,),
@@ -185,7 +182,12 @@ def get_newsletter_audience_summary(newsletter_id):
             "newsletter": dict(newsletter),
             "active_count": active_count,
             "delivered_count": delivered_count,
-            "remaining_count": max(active_count - delivered_count, 0),
+            "remaining_count": len(newsletter_attempts.untouched(conn, newsletter_id)),
+            "held_count": newsletter_attempts.held_count(conn, newsletter_id),
+            "held_recipients": newsletter_attempts.review_sample(conn, newsletter_id),
+            "stale_send": bool(newsletter["stale_send"]),
+            "legacy_interrupted": (newsletter["status"] in ("PARTIAL", "SENDING")
+                                   and not newsletter["broadcast_generation"]),
         }
     finally:
         conn.close()
@@ -205,7 +207,7 @@ def _provider_message_id(response):
         except Exception:
             payload = {}
     if isinstance(payload, dict):
-        return payload.get("id") or payload.get("message_id")
+        return payload.get("id") or payload.get("message_id") or payload.get("messageId")
     return None
 
 
@@ -222,23 +224,27 @@ def _assert_recipient_isolation(payload, expected_email):
 def _post_private_email(payload, expected_email, idempotency_key=None):
     """Send only after enforcing the subscriber-recipient privacy invariant."""
     _assert_recipient_isolation(payload, expected_email)
-    headers = {
-        "Authorization": f"Bearer {RESEND_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
-    return requests.post(
-        RESEND_API_URL,
-        headers=headers,
-        json=payload,
-        timeout=RESEND_TIMEOUT_SECONDS,
+    return send_email(
+        payload,
+        provider=EMAIL_PROVIDER,
+        expected_email=expected_email,
+        idempotency_key=idempotency_key,
+        resend_api_key=RESEND_API_KEY,
+        brevo_api_key=BREVO_API_KEY,
+    )
+
+
+def _email_provider_configured():
+    return provider_is_configured(
+        EMAIL_PROVIDER,
+        resend_api_key=RESEND_API_KEY,
+        brevo_api_key=BREVO_API_KEY,
     )
 
 def send_welcome_email(recipient_email):
     """Sends a transactional welcome email to a new subscriber."""
-    if not RESEND_API_KEY:
-        logger.error("❌ ERROR: RESEND_API_KEY missing.")
+    if not _email_provider_configured():
+        logger.error("Email provider %s is not configured.", EMAIL_PROVIDER)
         return False
         
     logger.info("🚀 Sending welcome email to %s...", recipient_email)
@@ -274,15 +280,15 @@ def send_welcome_email(recipient_email):
         return False
 
 
-def send_confirmation_email(recipient_email, confirmation_url, *, include_result=False):
+def send_confirmation_email(recipient_email, confirmation_url, *, include_result=False, queue_context=None):
     """Send a double opt-in confirmation email before activating a subscriber."""
     def result(accepted, message_id=None):
         if include_result:
             return {"accepted": accepted, "message_id": message_id}
         return accepted
 
-    if not RESEND_API_KEY:
-        logger.error("❌ ERROR: RESEND_API_KEY missing.")
+    if not _email_provider_configured():
+        logger.error("Email provider %s is not configured.", EMAIL_PROVIDER)
         return result(False)
 
     try:
@@ -309,6 +315,13 @@ def send_confirmation_email(recipient_email, confirmation_url, *, include_result
         "subject": "Confirm your DailyAIWire subscription",
         "html": html_content,
     }
+    if queue_context is not None:
+        if EMAIL_PROVIDER != "brevo" or not include_result:
+            raise ValueError("Queued confirmations require Brevo and structured results")
+        from services.confirmation_queue import enqueue_confirmation
+        conn, subscriber_id, placement, expected_token_hash = queue_context
+        return enqueue_confirmation(conn, payload=payload, subscriber_id=subscriber_id,
+                                    placement=placement, expected_token_hash=expected_token_hash)
     try:
         response = _post_private_email(payload, recipient_email)
         if response.status_code in [200, 201]:
@@ -381,7 +394,7 @@ def build_email_html(newsletter_id, template='email/briefing.html', recipient_em
 def send_test_newsletter(newsletter_id, recipient_email):
     """Send a private preview without changing broadcast or delivery state."""
     recipient_email = (recipient_email or "").strip().lower()
-    if not RESEND_API_KEY or not EMAIL_PATTERN.fullmatch(recipient_email):
+    if not _email_provider_configured() or not EMAIL_PATTERN.fullmatch(recipient_email):
         return False
 
     conn = sqlite3.connect(DB_PATH, timeout=RESEND_TIMEOUT_SECONDS)
@@ -419,16 +432,21 @@ def send_newsletter(
     reservation_held=False,
     expected_recipient_count=None,
 ):
-    if not RESEND_API_KEY:
-        logger.error("ERROR: RESEND_API_KEY not found in environment.")
+    if not _email_provider_configured():
+        logger.error("Email provider %s is not configured.", EMAIL_PROVIDER)
         if reservation_held:
-            finalize_newsletter_send(newsletter_id, "PARTIAL", "RESEND_API_KEY missing")
+            finalize_newsletter_send(
+                newsletter_id,
+                "PARTIAL",
+                f"{EMAIL_PROVIDER} email provider is not configured",
+            )
         return False
 
     if not reservation_held and not reserve_newsletter_send(newsletter_id):
         logger.warning("Newsletter %d is already sending or is not eligible.", newsletter_id)
         return False
 
+    generation = None
     conn = sqlite3.connect(DB_PATH, timeout=RESEND_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
     try:
@@ -441,38 +459,12 @@ def send_newsletter(
             logger.warning("Newsletter %d has no active send reservation.", newsletter_id)
             return False
 
-        subscribers = get_active_subscribers()
-        if not subscribers:
-            conn.execute(
-                """
-                UPDATE newsletters
-                SET status = 'PARTIAL', broadcast_finished_at = CURRENT_TIMESTAMP,
-                    last_send_error = 'No active subscribers'
-                WHERE id = ? AND status = 'SENDING'
-                """,
-                (newsletter_id,),
-            )
-            conn.commit()
+        generation = newsletter["broadcast_generation"]
+        if not generation:
             return False
-
-        logger.info(
-            "Processing broadcast for '%s' to %d active subscribers...",
-            newsletter["subject"],
-            len(subscribers),
-        )
+        pending_subscribers = newsletter_attempts.untouched(conn, newsletter_id)
         template = 'email/apology_briefing.html' if is_apology else 'email/briefing.html'
         success_count = 0
-        pending_subscribers = []
-        for sub_email in subscribers:
-            delivered = conn.execute(
-                """
-                SELECT id FROM newsletter_deliveries
-                WHERE newsletter_id = ? AND lower(recipient_email) = lower(?)
-                """,
-                (newsletter_id, sub_email),
-            ).fetchone()
-            if not delivered:
-                pending_subscribers.append(sub_email)
 
         if (
             expected_recipient_count is not None
@@ -487,15 +479,14 @@ def send_newsletter(
                 UPDATE newsletters
                 SET status = 'PARTIAL', broadcast_finished_at = CURRENT_TIMESTAMP,
                     last_send_error = ?
-                WHERE id = ? AND status = 'SENDING'
+                WHERE id = ? AND status = 'SENDING' AND broadcast_generation = ?
                 """,
-                (error, newsletter_id),
+                (error, newsletter_id, generation),
             )
             conn.commit()
             logger.warning("Newsletter %d %s", newsletter_id, error)
             return False
 
-        skip_count = len(subscribers) - len(pending_subscribers)
         fail_count = 0
         errors = []
 
@@ -517,61 +508,72 @@ def send_newsletter(
                         "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
                     },
                 }
-                response = _post_private_email(
-                    payload,
-                    sub_email,
-                    idempotency_key=(
-                        f"newsletter-{newsletter_id}-"
-                        f"{_tracking_token(newsletter_id, sub_email)}"
-                    ),
-                )
+                key = f"newsletter-{newsletter_id}-{_tracking_token(newsletter_id, sub_email)}"
+                if not newsletter_attempts.claim(conn, newsletter_id, sub_email, key, generation):
+                    continue
+                response = _post_private_email(payload, sub_email, idempotency_key=key)
                 if response.status_code not in (200, 201):
-                    raise RuntimeError(f"Resend returned HTTP {response.status_code}")
+                    raise RuntimeError(
+                        f"{EMAIL_PROVIDER} returned HTTP {response.status_code}"
+                    )
 
                 conn.execute(
                     """
                     INSERT INTO newsletter_deliveries (
                         newsletter_id, recipient_email, status, tracking_token,
-                        resend_message_id, provider_response
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        resend_message_id, email_provider, provider_message_id,
+                        provider_response
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         newsletter_id,
                         sub_email,
                         "ACCEPTED",
                         _tracking_token(newsletter_id, sub_email),
+                        _provider_message_id(response) if EMAIL_PROVIDER == "resend" else None,
+                        EMAIL_PROVIDER,
                         _provider_message_id(response),
                         (response.text or "")[:2000],
                     ),
                 )
+                newsletter_attempts.settle(conn, newsletter_id, sub_email)
                 conn.commit()
                 success_count += 1
             except Exception as exc:
-                logger.error("Newsletter delivery failed for %s: %s", sub_email, exc)
-                errors.append(str(exc))
+                conn.rollback()
+                logger.error("Newsletter %d recipient attempt failed (%s)", newsletter_id, type(exc).__name__)
+                errors.append(type(exc).__name__)
                 fail_count += 1
 
             time.sleep(2.0)
 
-        final_status = "SENT" if fail_count == 0 else "PARTIAL"
+        conn.execute("BEGIN IMMEDIATE")
+        held = newsletter_attempts.held_count(conn, newsletter_id)
+        if held:
+            errors.insert(0, f"{held} recipient attempt(s) held for review; do not resend.")
+        if not held and not success_count and not conn.execute(
+            "SELECT 1 FROM newsletter_deliveries WHERE newsletter_id=? LIMIT 1", (newsletter_id,)
+        ).fetchone():
+            errors.append("No active recipients")
+        final_status = "PARTIAL" if errors else "SENT"
         error_summary = "; ".join(errors[:5])[:2000] if errors else None
-        conn.execute(
+        finished = conn.execute(
             """
             UPDATE newsletters
             SET status = ?, broadcast_finished_at = CURRENT_TIMESTAMP, last_send_error = ?
-            WHERE id = ? AND status = 'SENDING'
+            WHERE id = ? AND status = 'SENDING' AND broadcast_generation = ?
             """,
-            (final_status, error_summary, newsletter_id),
+            (final_status, error_summary, newsletter_id, generation),
         )
         conn.commit()
         logger.info(
-            "Broadcast complete. Sent: %d | Skipped: %d | Failed: %d | Status: %s",
+            "Broadcast complete. Accepted: %d | Held: %d | Failed: %d | Status: %s",
             success_count,
-            skip_count,
+            held,
             fail_count,
             final_status,
         )
-        return True
+        return finished.rowcount == 1 and final_status == "SENT"
     except Exception as exc:
         conn.rollback()
         logger.exception("Fatal newsletter broadcast error for id=%s", newsletter_id)
@@ -581,9 +583,9 @@ def send_newsletter(
                 UPDATE newsletters
                 SET status = 'PARTIAL', broadcast_finished_at = CURRENT_TIMESTAMP,
                     last_send_error = ?
-                WHERE id = ? AND status = 'SENDING'
+                WHERE id = ? AND status = 'SENDING' AND broadcast_generation = ?
                 """,
-                (str(exc)[:2000], newsletter_id),
+                (type(exc).__name__, newsletter_id, generation),
             )
             conn.commit()
         except Exception:

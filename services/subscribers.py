@@ -361,7 +361,12 @@ def get_subscriber_funnel(conn: sqlite3.Connection, days: int = 30) -> dict:
     ensure_subscriber_events_schema(conn)
     window = f"-{days} days"
     tracking_row = conn.execute(
-        "SELECT MIN(created_at) AS started_at FROM subscriber_events WHERE event_type = 'form_view'"
+        """
+        SELECT MIN(created_at) AS started_at
+        FROM subscriber_events
+        WHERE event_type = 'form_view'
+          AND COALESCE(reason, '') NOT LIKE 'bot_traffic_%'
+        """
     ).fetchone()
     tracking_started_at = _row_value(tracking_row, "started_at", 0) if tracking_row else None
 
@@ -372,6 +377,7 @@ def get_subscriber_funnel(conn: sqlite3.Connection, days: int = 30) -> dict:
                COUNT(*) AS count
         FROM subscriber_events
         WHERE event_type = 'form_view'
+          AND COALESCE(reason, '') NOT LIKE 'bot_traffic_%'
           AND datetime(created_at) >= datetime('now', ?)
         GROUP BY COALESCE(NULLIF(placement, ''), 'unknown')
         ''',

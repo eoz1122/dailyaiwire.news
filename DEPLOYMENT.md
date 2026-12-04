@@ -177,6 +177,39 @@ The timer runs on Sunday at 18:05 Europe/Berlin with a short randomized delay.
 The runner skips generation when any newsletter was created in the previous 24
 hours, so manual and scheduled runs cannot create duplicate drafts.
 
+### 5d. Configure the Brevo signup confirmation timer
+
+This is separate from the weekly draft timer. Install it **before opening
+signup traffic** on a fresh deployment with queued confirmations enabled.
+Confirm the web process and worker use the same application directory, SQLite
+database and environment. Set `DAILYAIWIRE_EMAIL_PROVIDER=brevo`,
+`CONFIRMATION_QUEUE_ENABLED=1`, and the Brevo credential in the private
+environment file. Do not print that file. On an existing host, check for a
+confirmation timer or cron worker under another name before installing a second.
+
+```bash
+sudo install -m 0644 ops/systemd/dailyaiwire-confirmation-queue.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now dailyaiwire-confirmation-queue.timer
+systemctl is-enabled dailyaiwire-confirmation-queue.timer
+systemctl is-active dailyaiwire-confirmation-queue.timer
+systemctl list-timers --all dailyaiwire-confirmation-queue.timer
+systemctl show dailyaiwire-confirmation-queue.service -p Result -p ExecMainStatus -p ExecMainExitTimestamp
+```
+
+Expect an enabled, active timer with a next firing and, after its first tick,
+a recent service exit with `Result=success` and `ExecMainStatus=0`. The
+one-shot service is normally inactive between ticks. It processes at most one
+due confirmation per run; successful exits alone do not prove delivery.
+If signups remain queued, verify the enable flag and monitor the age of due
+outbox rows without dumping recipient addresses or payloads. A provider
+acceptance does not activate a subscriber.
+
+To pause or roll back scheduling, pause new signup admissions, then run
+`sudo systemctl disable --now dailyaiwire-confirmation-queue.timer`.
+Allow any in-flight service invocation to finish. Leave the outbox and
+receipts intact; do not switch to synchronous sends to clear a backlog.
+
 ### 6. Configure Nginx
 
 Create `/etc/nginx/sites-available/dailyaiwire`:

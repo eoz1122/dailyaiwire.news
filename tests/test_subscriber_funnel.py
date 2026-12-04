@@ -458,13 +458,15 @@ def test_homepage_forms_capture_page_load_referrer(client):
     )
 
 
-def test_article_sidebar_states_the_weekly_reader_value(client):
+def test_article_sidebar_states_the_weekly_decision_value(client):
     response = client.get("/article/test-article-slug")
 
     assert response.status_code == 200
     assert b'data-article-sidebar-newsletter="true"' in response.data
-    assert b"What changed, why it matters, and the original sources" in response.data
-    assert b"Get the weekly briefing" in response.data
+    assert b'data-article-sidebar-offer="decision-brief-v1"' in response.data
+    assert b"Turn this week's AI news into decisions." in response.data
+    assert b"The developments worth your attention" in response.data
+    assert b"Get the decision brief" in response.data
     assert b'value="article_sidebar"' in response.data
 
 

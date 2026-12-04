@@ -1,0 +1,14 @@
+[Unit]
+Description=Process one due DailyAIWire signup confirmation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dailyai
+Group=dailyai
+WorkingDirectory=/home/dailyai/dailyaiwire.news
+EnvironmentFile=/home/dailyai/dailyaiwire.news/.env
+ExecStart=/home/dailyai/dailyaiwire.news/venv/bin/python /home/dailyai/dailyaiwire.news/scripts/run_confirmation_queue.py
+NoNewPrivileges=true
+TimeoutStartSec=90s

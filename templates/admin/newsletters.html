@@ -114,7 +114,7 @@
 
             <!-- Actions -->
             <div class="flex items-center gap-2 flex-shrink-0 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
-                {% if nl.status in ['DRAFT', 'PARTIAL', 'SCHEDULED'] %}
+                {% if nl.status in ['DRAFT', 'PARTIAL', 'SCHEDULED', 'SENDING'] %}
                 <a href="/admin/newsletter/send/{{ nl.id }}"
                     class="px-4 py-2 bg-blue-600 text-white rounded-lg text-xs font-bold hover:bg-blue-500 transition-colors min-h-[40px] flex items-center">
                     Review Send

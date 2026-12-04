@@ -4,6 +4,8 @@ Search, trends, and tracking endpoints.
 """
 import base64
 import hashlib
+import hmac
+import json
 import logging
 import os
 
@@ -12,6 +14,7 @@ from flask_login import current_user
 
 from extensions import csrf, limiter
 from db import get_db_connection
+from services.brevo_webhooks import brevo_event_id, process_brevo_event
 from services.resend_webhooks import process_resend_event, verify_resend_webhook
 from services.traffic_quality import is_likely_bot
 from services.subscribers import (
@@ -27,6 +30,7 @@ api_bp = Blueprint('api', __name__)
 AUDIO_DEDUPE_MINUTES = 30
 SUBSCRIBE_VIEW_DEDUPE_MINUTES = 30
 RESEND_WEBHOOK_MAX_BYTES = 256 * 1024
+BREVO_WEBHOOK_MAX_BYTES = 256 * 1024
 def _hash_value(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -343,6 +347,45 @@ def resend_webhook():
         return {"error": "Invalid event"}, 400
     except Exception:
         logger.exception("Failed to persist verified Resend webhook")
+        return {"error": "Webhook processing failed"}, 500
+
+
+@api_bp.route('/api/webhooks/brevo', methods=['POST'])
+@csrf.exempt
+@limiter.limit("120 per minute")
+def brevo_webhook():
+    """Authenticate and idempotently process Brevo provider events."""
+    webhook_token = os.getenv("BREVO_WEBHOOK_TOKEN")
+    if not webhook_token:
+        logger.critical("BREVO_WEBHOOK_TOKEN is not configured")
+        return {"error": "Webhook unavailable"}, 503
+
+    authorization = request.headers.get("Authorization", "")
+    expected = f"Bearer {webhook_token}"
+    if not hmac.compare_digest(authorization.encode("utf-8"), expected.encode("utf-8")):
+        return {"error": "Invalid webhook"}, 401
+
+    if request.content_length and request.content_length > BREVO_WEBHOOK_MAX_BYTES:
+        return {"error": "Payload too large"}, 413
+    raw_body = request.stream.read(BREVO_WEBHOOK_MAX_BYTES + 1)
+    if len(raw_body) > BREVO_WEBHOOK_MAX_BYTES:
+        return {"error": "Payload too large"}, 413
+    if not request.is_json:
+        return {"error": "Invalid event"}, 400
+    try:
+        payload = json.loads(raw_body)
+    except (ValueError, RecursionError):
+        return {"error": "Invalid event"}, 400
+    if not isinstance(payload, dict):
+        return {"error": "Invalid event"}, 400
+    try:
+        result = process_brevo_event(brevo_event_id(payload), payload)
+        return {"received": True, **result}, 200
+    except ValueError:
+        logger.warning("Rejected malformed Brevo event")
+        return {"error": "Invalid event"}, 400
+    except Exception:
+        logger.exception("Failed to persist verified Brevo webhook")
         return {"error": "Webhook processing failed"}, 500
 
 

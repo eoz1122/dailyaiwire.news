@@ -32,6 +32,7 @@ def test_send_confirmation_email_uses_confirmation_template(client, monkeypatch)
         captured["timeout"] = timeout
         return FakeResponse()
 
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setattr(newsletter_sender.requests, "post", fake_post)
 
@@ -60,6 +61,7 @@ def test_confirmation_send_result_includes_provider_message_id(client, monkeypat
         def json():
             return {"id": "confirmation_message_123"}
 
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setattr(
         newsletter_sender.requests,

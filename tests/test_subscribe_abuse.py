@@ -106,7 +106,7 @@ def test_subscribe_suppresses_repeat_blocked_source_without_extra_event(client):
     assert rows[0]["reason"] == "honeypot"
 
 
-def test_subscribe_rejects_too_fast_submission_without_inserting(client):
+def test_subscribe_requests_retry_for_too_fast_submission_without_inserting(client):
     _reset_subscribers()
 
     response = _post_subscribe(
@@ -115,7 +115,7 @@ def test_subscribe_rejects_too_fast_submission_without_inserting(client):
         form_loaded_at=str(int(time.time())),
     )
 
-    assert response.status_code == 302
+    assert response.status_code == 400
     assert _subscriber_rows() == []
     assert _event_rows()[0]["event_type"] == "blocked"
     assert _event_rows()[0]["reason"] == "submitted_too_fast"
@@ -185,6 +185,7 @@ def test_subscribe_persists_confirmation_provider_message_id(client, monkeypatch
     import newsletter_sender
 
     _reset_subscribers()
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "brevo")
     monkeypatch.setattr(
         newsletter_sender,
         "send_confirmation_email",
@@ -201,14 +202,16 @@ def test_subscribe_persists_confirmation_provider_message_id(client, monkeypatch
     conn.row_factory = sqlite3.Row
     delivery = conn.execute(
         """
-        SELECT c.resend_message_id, c.status, s.email
+        SELECT c.email_provider, c.provider_message_id, c.resend_message_id, c.status, s.email
         FROM confirmation_deliveries c
         JOIN subscribers s ON s.id = c.subscriber_id
         """
     ).fetchone()
     conn.close()
     assert dict(delivery) == {
-        "resend_message_id": "confirmation_message_456",
+        "email_provider": "brevo",
+        "provider_message_id": "confirmation_message_456",
+        "resend_message_id": None,
         "status": "ACCEPTED",
         "email": "tracked-confirmation@example.com",
     }
@@ -291,19 +294,22 @@ def test_pending_subscriber_can_retry_a_failed_confirmation_send(client, monkeyp
     subscribers = _subscriber_rows()
     assert len(subscribers) == 1
     assert subscribers[0]["confirmation_token_hash"] == confirmation_token_hash(
-        "accepted-token"
+        "failed-token"
     )
     event_types = [row["event_type"] for row in _event_rows()]
     assert event_types.count("confirmation_failed") == 1
     assert event_types.count("confirmation_sent") == 1
 
 
-def test_confirmation_delivery_issue_page_prompts_a_retry(client):
+def test_confirmation_delivery_issue_page_does_not_claim_timeout_means_unsent(client):
     response = client.get("/thank-you?status=delivery_issue")
 
     assert response.status_code == 200
-    assert b"We could not send the confirmation email" in response.data
-    assert b'href="/subscribe"' in response.data
+    assert b"we could not confirm that the email was sent" in response.data
+    assert b"Repeated submissions will not help" in response.data
+    assert b'href="/contact"' in response.data
+    assert b"Try Again" not in response.data
+    assert b"Contact Support" in response.data
 
 
 def test_subscribe_records_allowlisted_signup_placement(client):

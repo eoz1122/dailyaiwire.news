@@ -232,6 +232,7 @@ def test_welcome_email_uses_request_timeout(monkeypatch):
         captured["timeout"] = timeout
         return DummyResponse()
 
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setattr(newsletter_sender.requests, "post", fake_post)
 
@@ -295,6 +296,7 @@ def test_send_newsletter_uses_request_timeout(monkeypatch):
         return DummyResponse()
 
     monkeypatch.setattr(newsletter_sender, "DB_PATH", db_module.DB_PATH)
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setenv("SECRET_KEY", "ci-test-newsletter-secret")
     monkeypatch.setattr(newsletter_sender.requests, "post", fake_post)
@@ -351,7 +353,7 @@ def test_subscriber_email_module_has_one_guarded_network_gateway():
             ):
                 functions_with_direct_posts.append(node.name)
 
-    assert functions_with_direct_posts == ["_post_private_email"]
+    assert functions_with_direct_posts == []
 
 
 def test_private_email_gateway_rejects_before_network(monkeypatch):
@@ -424,6 +426,7 @@ def test_send_newsletter_adds_unsubscribe_headers_and_provider_id(monkeypatch):
         return DummyResponse()
 
     monkeypatch.setattr(newsletter_sender, "DB_PATH", db_module.DB_PATH)
+    monkeypatch.setattr(newsletter_sender, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(newsletter_sender, "RESEND_API_KEY", "test-key")
     monkeypatch.setenv("SECRET_KEY", "ci-test-newsletter-secret")
     monkeypatch.setattr(newsletter_sender.requests, "post", fake_post)

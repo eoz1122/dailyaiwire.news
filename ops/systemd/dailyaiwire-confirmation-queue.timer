@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll the DailyAIWire signup confirmation outbox
+
+[Timer]
+Unit=dailyaiwire-confirmation-queue.service
+OnActiveSec=5s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
