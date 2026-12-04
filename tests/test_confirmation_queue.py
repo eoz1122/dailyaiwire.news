@@ -96,6 +96,81 @@ def test_exact_provider_duplicate_is_accepted_not_resent_or_marked_delivered(que
     assert conn.execute("SELECT provider_message_id FROM confirmation_deliveries").fetchone()[0] is None
 
 
+def test_delete_scrubs_queued_confirmation_before_worker_runs(queue, monkeypatch):
+    from services.subscriber_deletion import delete_subscriber_with_audit
+
+    q, path, conn, _, payload = queue
+    enqueue(queue)
+    other = "other@example.invalid"
+    conn.execute("INSERT INTO subscribers (id,email,status,confirmation_token_hash) VALUES (2,?,'PENDING',?)",
+                 (other, "b" * 64))
+    q.enqueue_confirmation(conn, subscriber_id=2, expected_token_hash="b" * 64,
+                           placement="homepage_inline", payload={**payload, "to": [other], "html": "other link"})
+    assert delete_subscriber_with_audit(conn, 1, "test-admin")
+    assert tuple(conn.execute("SELECT state,payload FROM confirmation_outbox WHERE subscriber_id=1").fetchone()) == (
+        "cancelled", None)
+    sent = []
+
+    def fake_send(message, **kwargs):
+        sent.extend(message["to"])
+        return response()
+
+    monkeypatch.setattr(q, "send_email", fake_send)
+    assert q.run_once(path) == "accepted"
+    assert q.run_once(path) == "idle"
+    assert sent == [other]
+
+
+def test_delete_during_provider_call_cannot_restore_payload_or_retry(queue, monkeypatch):
+    from services.subscriber_deletion import delete_subscriber_with_audit
+
+    q, path, conn, _, _ = queue
+    enqueue(queue)
+
+    def in_flight(*args, **kwargs):
+        assert delete_subscriber_with_audit(conn, 1, "test-admin")
+        raise requests.ReadTimeout("synthetic ambiguous result")
+
+    monkeypatch.setattr(q, "send_email", in_flight)
+    assert q.run_once(path) == "stale"
+    assert tuple(conn.execute("SELECT state,payload,lease_until FROM confirmation_outbox").fetchone()) == (
+        "uncertain", None, None)
+    assert q.run_once(path) == "idle"
+
+
+def test_delete_scrubs_waiting_retry_without_claiming_it_was_never_sent(queue, monkeypatch):
+    from services.subscriber_deletion import delete_subscriber_with_audit
+
+    q, path, conn, clock, _ = queue
+    enqueue(queue)
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append(True)
+        raise requests.ReadTimeout("synthetic ambiguous result")
+
+    monkeypatch.setattr(q, "send_email", timeout)
+    assert q.run_once(path) == "retry"
+    assert delete_subscriber_with_audit(conn, 1, "test-admin")
+    assert tuple(conn.execute("SELECT state,payload FROM confirmation_outbox").fetchone()) == ("uncertain", None)
+    clock[0] += 300
+    assert q.run_once(path) == "idle"
+    assert len(calls) == 1
+
+
+def test_failed_delete_rolls_back_confirmation_cleanup(queue):
+    from services.subscriber_deletion import delete_subscriber_with_audit
+
+    _, _, conn, _, _ = queue
+    enqueue(queue)
+    before = tuple(conn.execute("SELECT state,payload FROM confirmation_outbox").fetchone())
+    conn.execute("""CREATE TRIGGER refuse_delete BEFORE DELETE ON subscribers
+                    BEGIN SELECT RAISE(ABORT,'synthetic failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic failure"):
+        delete_subscriber_with_audit(conn, 1, "test-admin")
+    assert tuple(conn.execute("SELECT state,payload FROM confirmation_outbox").fetchone()) == before
+
+
 def test_legacy_delivery_schema_does_not_strand_pending_signup(queue, monkeypatch):
     from unittest.mock import Mock
 

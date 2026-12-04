@@ -27,6 +27,18 @@ def delete_subscriber_with_audit(conn, subscriber_id: int, admin_id: str) -> boo
                 (subscriber_id, admin_id, prior_status, reason)
             VALUES (?, ?, ?, 'admin_delete')
         """, (subscriber_id, str(admin_id), row[0] or "UNKNOWN"))
+        # Older installations may never have enabled queued confirmations.
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='confirmation_outbox'"
+        ).fetchone():
+            conn.execute("""
+                UPDATE confirmation_outbox
+                SET payload=NULL, lease_until=NULL,
+                    state=CASE WHEN state='queued' AND attempts=0 THEN 'cancelled'
+                               WHEN state IN ('queued','sending','retry') THEN 'uncertain'
+                               ELSE state END
+                WHERE subscriber_id=?
+            """, (subscriber_id,))
         conn.execute("DELETE FROM subscribers WHERE id = ?", (subscriber_id,))
         conn.commit()
         return True
