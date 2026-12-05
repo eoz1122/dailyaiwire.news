@@ -57,6 +57,14 @@ def _target(url):
     return parsed.scheme, hostname, port, authority, path, addresses[0]
 
 
+def _inflate_html(body, window):
+    decoder = zlib.decompressobj(window)
+    decoded = decoder.decompress(body, MAX_HTML_BYTES + 1)
+    if len(decoded) > MAX_HTML_BYTES or not decoder.eof or decoder.unused_data:
+        return None
+    return decoded
+
+
 def _read_html(response):
     encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
     if encoding not in {"identity", "gzip", "deflate"}:
@@ -72,9 +80,14 @@ def _read_html(response):
         encoding = "gzip"
     if encoding != "identity":
         window = zlib.MAX_WBITS + 16 if encoding == "gzip" else zlib.MAX_WBITS
-        decoder = zlib.decompressobj(window)
-        body = decoder.decompress(body, MAX_HTML_BYTES + 1)
-        if len(body) > MAX_HTML_BYTES or not decoder.eof or decoder.unused_data:
+        try:
+            body = _inflate_html(body, window)
+        except zlib.error:
+            if encoding != "deflate":
+                raise
+            # Some HTTP servers send raw DEFLATE without the zlib wrapper.
+            body = _inflate_html(body, -zlib.MAX_WBITS)
+        if body is None:
             return None
 
     # Charset detection only: never pass bounded bytes to an auto-decompressor.

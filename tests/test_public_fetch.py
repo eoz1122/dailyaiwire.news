@@ -96,14 +96,19 @@ def test_network_failure_does_not_escape_into_fetcher(transport):
     pool.close.assert_called_once()
 
 
-@pytest.mark.parametrize("encoding", ["gzip", "deflate", None], ids=["gzip", "deflate", "unlabelled-gzip"])
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "raw-deflate", None],
+                         ids=["gzip", "deflate", "raw-deflate", "unlabelled-gzip"])
 @pytest.mark.parametrize("size", [64, 65], ids=["at-limit", "over-limit"])
 def test_compressed_html_respects_decoded_limit(transport, monkeypatch, encoding, size):
     fetch, _, pool = transport
     monkeypatch.setattr(fetch, "MAX_HTML_BYTES", 64)
     html = b"<p>" + b"x" * (size - 7) + b"</p>"
-    wire = zlib.compress(html) if encoding == "deflate" else gzip.compress(html)
-    headers = {"Content-Encoding": encoding} if encoding else {}
+    if encoding == "raw-deflate":
+        wire = zlib.compress(html, wbits=-zlib.MAX_WBITS)
+        headers = {"Content-Encoding": "deflate"}
+    else:
+        wire = zlib.compress(html) if encoding == "deflate" else gzip.compress(html)
+        headers = {"Content-Encoding": encoding} if encoding else {}
     reply = response(body=wire, **headers)
     pool.request.return_value = reply
     make_decoder = zlib.decompressobj
@@ -114,7 +119,7 @@ def test_compressed_html_respects_decoded_limit(transport, monkeypatch, encoding
 
         class ObservedDecoder:
             def decompress(self, data, max_length=0):
-                decodes(max_length)
+                decodes(window, max_length)
                 return decoder.decompress(data, max_length)
 
             def __getattr__(self, name):
@@ -125,7 +130,11 @@ def test_compressed_html_respects_decoded_limit(transport, monkeypatch, encoding
     monkeypatch.setattr(zlib, "decompressobj", observe_decoder)
     assert len(wire) < 64
     assert fetch.fetch_public_html("https://example.com/") == (html.decode() if size == 64 else None)
-    decodes.assert_called_once_with(65)
+    if encoding == "raw-deflate":
+        assert decodes.call_args_list[-1].args == (-zlib.MAX_WBITS, 65)
+        assert all(attempt.args[1] == 65 for attempt in decodes.call_args_list)
+    else:
+        decodes.assert_called_once_with(zlib.MAX_WBITS if encoding == "deflate" else zlib.MAX_WBITS + 16, 65)
     reply.read.assert_called_once_with(65, decode_content=False)
     reply.close.assert_called_once()
 
@@ -133,9 +142,11 @@ def test_compressed_html_respects_decoded_limit(transport, monkeypatch, encoding
 @pytest.mark.parametrize("wire, encoding", [
     (gzip.compress(b"hello")[:-1], "gzip"),
     (gzip.compress(b"hello") + gzip.compress(b"world"), "gzip"),
+    (zlib.compress(b"hello", wbits=-zlib.MAX_WBITS)[:-1], "deflate"),
+    (zlib.compress(b"hello", wbits=-zlib.MAX_WBITS) + b"extra", "deflate"),
     (b"hello", "br"),
     (b"hello", "gzip, deflate"),
-], ids=["truncated", "second-member", "unsupported", "stacked"])
+], ids=["truncated", "second-member", "truncated-raw", "trailing-raw", "unsupported", "stacked"])
 def test_rejects_incomplete_trailing_or_unsupported_compression(transport, wire, encoding):
     fetch, _, pool = transport
     pool.request.return_value = response(body=wire, **{"Content-Encoding": encoding})

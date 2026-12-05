@@ -1,6 +1,13 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-05T22:39:20+01:00 - Restore bounded raw HTTP DEFLATE support
+
+For Content-Encoding: deflate, try the zlib wrapper first. On a decoder error
+only, try raw DEFLATE against the same bytes without fetching again. Both
+formats use the same output ceiling during decompression and require one
+complete stream without trailing data. Never retry a size-limit refusal.
+
 ## 2026-12-05T22:20:49+01:00 - Bound HTML decompression before text decoding
 
 Read at most the wire limit plus one byte with HTTP auto-decoding disabled.
