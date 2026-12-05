@@ -61,6 +61,12 @@ def _signup_result(state):
 
 def enqueue_confirmation(conn, *, payload, subscriber_id, placement, expected_token_hash):
     """Commit one immutable send per subscriber/token, without network calls."""
+    return _reserve_confirmation(conn, payload=payload, subscriber_id=subscriber_id, placement=placement,
+                                 expected_token_hash=expected_token_hash, inline_id=None)
+
+
+def _reserve_confirmation(conn, *, payload, subscriber_id, placement, expected_token_hash, inline_id):
+    """Return a signup result, or None if this caller owns the inline attempt."""
     ensure_queue_schema(conn)
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
@@ -77,11 +83,16 @@ def enqueue_confirmation(conn, *, payload, subscriber_id, placement, expected_to
         if payload.get("to") != [subscriber[0]] or "cc" in payload or "bcc" in payload:
             raise ValueError("Confirmation requires exactly one matching recipient")
         existing = conn.execute(
-            "SELECT state FROM confirmation_outbox WHERE subscriber_id=? AND token_hash=?",
+            "SELECT state,last_error FROM confirmation_outbox WHERE subscriber_id=? AND token_hash=?",
             (subscriber_id, subscriber[2]),
         ).fetchone()
-        if existing:
+        if existing and tuple(existing) == ("failed", "inline_rejected"):
+            conn.execute("DELETE FROM confirmation_outbox WHERE subscriber_id=? AND token_hash=?",
+                         (subscriber_id, expected_token_hash))
+        elif existing:
             conn.commit()
+            if tuple(existing) == ("sending", "inline_unconfirmed"):
+                return _signup_result("uncertain")
             return _signup_result(existing[0])
         if has_receipts:
             previous = conn.execute(
@@ -100,6 +111,16 @@ def enqueue_confirmation(conn, *, payload, subscriber_id, placement, expected_to
                 conn.commit()
                 return _signup_result("uncertain")
         now = time.time()
+        if inline_id:
+            # No payload or lease: the timer must never replay an inline claim.
+            conn.execute("""
+                INSERT INTO confirmation_outbox
+                    (id,subscriber_id,token_hash,placement,state,attempts,last_error,
+                     first_attempt_at,created_at,next_attempt_at)
+                VALUES (?,?,?,?,'sending',1,'inline_unconfirmed',?,?,?)
+            """, (inline_id, subscriber_id, expected_token_hash, placement, now, now, now))
+            conn.commit()
+            return None
         conn.execute(
             """INSERT INTO confirmation_outbox
                (id,subscriber_id,token_hash,payload,placement,created_at,next_attempt_at)
@@ -115,8 +136,8 @@ def enqueue_confirmation(conn, *, payload, subscriber_id, placement, expected_to
         raise
 
 
-def _finish(conn, row, state, reason, message_id=None):
-    """Persist the outcome and its audit atomically; never log payloads."""
+def _finish(conn, row, state, reason, message_id=None, *, email=None):
+    """Keep receipts atomic; an inline rejection must survive audit failure."""
     updated = conn.execute(
         """UPDATE confirmation_outbox SET state=?,last_error=?,provider_message_id=?,
            lease_until=NULL,next_attempt_at=?,payload=CASE WHEN ? THEN NULL ELSE payload END
@@ -127,7 +148,8 @@ def _finish(conn, row, state, reason, message_id=None):
     if not updated.rowcount:
         conn.rollback()
         return "stale"
-    email = json.loads(row["payload"])["to"][0]
+    if email is None:
+        email = json.loads(row["payload"])["to"][0]
     if state == "accepted":
         from services.resend_webhooks import record_confirmation_delivery
         record_confirmation_delivery(conn, subscriber_id=row["subscriber_id"],
@@ -135,6 +157,14 @@ def _finish(conn, row, state, reason, message_id=None):
                                      email_provider="brevo", placement=row["placement"],
                                      token_hash=row["token_hash"], ensure_schema=False)
         _event(conn, row, email, "confirmation_sent", reason)
+    elif (state, reason) == ("failed", "inline_rejected"):
+        # A known rejection is safe to retry even if the secondary audit fails.
+        conn.commit()
+        try:
+            with conn:
+                _event(conn, row, email, "confirmation_failed", reason)
+        except sqlite3.Error:
+            logger.warning("Inline confirmation rejection saved; audit event not recorded")
     elif state in {"failed", "uncertain"}:
         _event(conn, row, email, "confirmation_failed", reason)
     elif state == "retry":
@@ -142,6 +172,41 @@ def _finish(conn, row, state, reason, message_id=None):
     conn.commit()
     logger.info("Confirmation queue outcome=%s reason=%s attempt=%s", state, reason, row["attempts"])
     return state
+
+
+def send_inline_confirmation(conn, *, payload, subscriber_id, placement, expected_token_hash, post_private):
+    from services.resend_webhooks import ensure_resend_webhook_schema
+
+    ensure_resend_webhook_schema(conn)
+    key = str(uuid.uuid4())
+    existing = _reserve_confirmation(conn, payload=payload, subscriber_id=subscriber_id, placement=placement,
+                                     expected_token_hash=expected_token_hash, inline_id=key)
+    if existing is not None:
+        return existing
+    email = payload["to"][0]
+    row = dict(id=key, subscriber_id=subscriber_id, token_hash=expected_token_hash,
+               placement=placement, attempts=1)
+    message_id = None
+    try:
+        response = post_private(payload, email, idempotency_key=key)
+    except requests.RequestException:
+        state, reason = "uncertain", "provider_network_error"
+    else:
+        if response.status_code in (200, 201):
+            state, reason = "accepted", "provider_accepted"
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("messageId"):
+                message_id = str(data["messageId"])[:255]
+        elif response.status_code in (401, 403, 422, 429):
+            state, reason = "failed", "inline_rejected"
+        else:
+            state, reason = "uncertain", f"provider_http_{response.status_code}"
+    with conn:
+        outcome = _finish(conn, row, state, reason, message_id, email=email)
+    return _signup_result("uncertain" if outcome == "stale" else outcome)
 
 
 def run_once(db_path):

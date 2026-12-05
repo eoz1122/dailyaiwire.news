@@ -1,6 +1,22 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-05T02:22:51+01:00 - Preserve known inline rejections if auditing fails
+
+Commit an explicit inline rejection before recording its subscriber event.
+If the event write fails, warn without contact data and let a later signup
+retry. If the rejection itself cannot be saved, keep the existing hold.
+Acceptance and its receipt remain atomic; ambiguous attempts are not replayed.
+
+## 2026-12-05T02:03:08+01:00 - Reserve inline Brevo signup confirmations before HTTP
+
+Queued and synchronous public signups share the outbox uniqueness constraint for
+the subscriber and token hash. An inline claim is committed without a payload
+or retry lease. Neither repeat signups nor the timer may replay an ambiguous
+attempt. Record acceptance and its receipt together; only an explicit rejection
+(HTTP 401, 403, 422 or 429) allows a later signup to retry. Do not clear holds
+on the basis of elapsed time. Pre-existing unrecorded sends cannot be inferred.
+
 ## 2026-12-04T21:36:15+01:00 - Clear confirmation payloads on subscriber deletion
 
 The admin deletion transaction clears all outbox payloads for that subscriber,

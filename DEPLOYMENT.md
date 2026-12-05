@@ -210,6 +210,14 @@ To pause or roll back scheduling, pause new signup admissions, then run
 Allow any in-flight service invocation to finish. Leave the outbox and
 receipts intact; do not switch to synchronous sends to clear a backlog.
 
+With the queue disabled, a public Brevo signup still records its attempt before
+contacting the provider. An interrupted attempt can remain in `sending` with
+`last_error='inline_unconfirmed'` and no lease; a timeout or ambiguous HTTP
+response becomes `uncertain`. These are not timer jobs. Reconcile held attempts
+against provider records; do not delete the rows or force another send.
+Before reverting to a version without the inline guard, pause signup admissions
+and keep the outbox and receipts intact.
+
 ### 6. Configure Nginx
 
 Create `/etc/nginx/sites-available/dailyaiwire`:
