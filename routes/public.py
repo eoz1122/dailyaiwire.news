@@ -263,7 +263,7 @@ def _send_subscription_confirmation(
         if not token_hash:
             raise ValueError("Invalid confirmation generation")
         queue_options = {}
-        if EMAIL_PROVIDER == "brevo" and os.getenv("CONFIRMATION_QUEUE_ENABLED") == "1":
+        if EMAIL_PROVIDER == "brevo":
             queue_options["queue_context"] = (
                 conn, subscriber_id, placement,
                 token_hash,
@@ -285,7 +285,7 @@ def _send_subscription_confirmation(
             accepted = bool(send_result)
             message_id = None
     except Exception as exc:
-        logger.error("Confirmation email provider request failed: %s", exc)
+        logger.error("Confirmation email provider request failed: %s", type(exc).__name__)
         accepted = False
         message_id = None
 

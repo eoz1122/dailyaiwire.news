@@ -317,11 +317,14 @@ def send_confirmation_email(recipient_email, confirmation_url, *, include_result
     }
     if queue_context is not None:
         if EMAIL_PROVIDER != "brevo" or not include_result:
-            raise ValueError("Queued confirmations require Brevo and structured results")
-        from services.confirmation_queue import enqueue_confirmation
+            raise ValueError("Tracked signup confirmations require Brevo and structured results")
+        from services.confirmation_queue import enqueue_confirmation, send_inline_confirmation
         conn, subscriber_id, placement, expected_token_hash = queue_context
-        return enqueue_confirmation(conn, payload=payload, subscriber_id=subscriber_id,
-                                    placement=placement, expected_token_hash=expected_token_hash)
+        options = dict(payload=payload, subscriber_id=subscriber_id, placement=placement,
+                       expected_token_hash=expected_token_hash)
+        if os.getenv("CONFIRMATION_QUEUE_ENABLED") == "1":
+            return enqueue_confirmation(conn, **options)
+        return send_inline_confirmation(conn, post_private=_post_private_email, **options)
     try:
         response = _post_private_email(payload, recipient_email)
         if response.status_code in [200, 201]:
