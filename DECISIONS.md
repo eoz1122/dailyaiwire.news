@@ -1,6 +1,14 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-04T21:36:15+01:00 - Clear confirmation payloads on subscriber deletion
+
+The admin deletion transaction clears all outbox payloads for that subscriber,
+cancels unclaimed work and stops retries. If a worker already claimed the send,
+delivery is uncertain: deletion cannot recall an in-flight provider request.
+Keep existing receipt and audit metadata. A failed deletion rolls back the queue
+changes too. This is not a backfill for historical deletions.
+
 ## 2026-12-04T00:59:21+01:00 - Schedule signup confirmations independently of broadcasts
 
 Use a dedicated timer for the existing one-shot queue worker. Wait 15 seconds
