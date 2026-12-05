@@ -33,7 +33,7 @@ def _submit(phase):
         assert json["headers"]["idempotencyKey"]
         if phase == "timeout":
             raise requests.ReadTimeout("synthetic lost response")
-        if phase == "reject":
+        if phase in ("reject", "reject-audit-error"):
             return SimpleNamespace(status_code=401, text="", json=lambda: {"code": "unauthorized"})
         if phase == "server-error":
             return SimpleNamespace(status_code=503, text="", json=lambda: {})
@@ -70,6 +70,7 @@ def _submit(phase):
     ("timeout", "0", ["timeout"]),
     ("server-error", "0", ["server-error"]),
     ("reject", "0", ["reject", "repeat"]),
+    ("reject-audit-error", "0", ["reject-audit-error", "repeat"]),
     ("success", "0", ["success"]),
 ])
 def test_fallback_restart_does_not_send_a_second_confirmation(tmp_path, first, repeat_queue, expected_calls):
@@ -78,6 +79,14 @@ def test_fallback_restart_does_not_send_a_second_confirmation(tmp_path, first, r
     path = tmp_path / "signup.db"
     with closing(sqlite3.connect(path)) as conn:
         ensure_resend_webhook_schema(conn)
+        if first == "reject-audit-error":
+            from services.subscribers import ensure_subscriber_events_schema
+
+            ensure_subscriber_events_schema(conn)
+            conn.execute("""CREATE TRIGGER fail_rejection_audit BEFORE INSERT ON subscriber_events
+                            WHEN NEW.reason='inline_rejected'
+                            BEGIN SELECT RAISE(ROLLBACK, 'synthetic audit write failure'); END""")
+            conn.commit()
     env = {"HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PATH": os.defpath,
            "PYTHON_DOTENV_DISABLED": "1", "SECRET_KEY": "synthetic-test-secret",
            "CONFIRMATION_QUEUE_ENABLED": "0", "DAILYAIWIRE_EMAIL_PROVIDER": "brevo",
@@ -90,9 +99,13 @@ def test_fallback_restart_does_not_send_a_second_confirmation(tmp_path, first, r
         assert run.returncode == expected_exit, run.stderr
         with closing(sqlite3.connect(path)) as conn:
             assert conn.execute("SELECT email,status FROM subscribers").fetchall() == [(EMAIL, "PENDING")]
-            if phase in ("crash", "timeout", "reject", "server-error"):
+            if phase in ("crash", "timeout", "reject", "reject-audit-error", "server-error"):
                 assert conn.execute("SELECT COUNT(*) FROM confirmation_deliveries").fetchone() == (0,)
-            if phase == "repeat" and first in ("success", "reject"):
+            if phase == "reject-audit-error":
+                assert conn.execute("SELECT state,last_error FROM confirmation_outbox").fetchall() == [
+                    ("failed", "inline_rejected")]
+                assert conn.execute("SELECT COUNT(*) FROM subscriber_events WHERE reason='inline_rejected'").fetchone() == (0,)
+            if phase == "repeat" and first in ("success", "reject", "reject-audit-error"):
                 assert conn.execute("SELECT COUNT(*) FROM confirmation_deliveries WHERE status='ACCEPTED'").fetchone() == (1,)
         calls = (tmp_path / "calls").read_text().splitlines()
         assert calls == ([first] if phase == first else expected_calls)

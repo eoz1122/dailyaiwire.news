@@ -137,7 +137,7 @@ def _reserve_confirmation(conn, *, payload, subscriber_id, placement, expected_t
 
 
 def _finish(conn, row, state, reason, message_id=None, *, email=None):
-    """Persist the outcome and its audit atomically; never log payloads."""
+    """Keep receipts atomic; an inline rejection must survive audit failure."""
     updated = conn.execute(
         """UPDATE confirmation_outbox SET state=?,last_error=?,provider_message_id=?,
            lease_until=NULL,next_attempt_at=?,payload=CASE WHEN ? THEN NULL ELSE payload END
@@ -157,6 +157,14 @@ def _finish(conn, row, state, reason, message_id=None, *, email=None):
                                      email_provider="brevo", placement=row["placement"],
                                      token_hash=row["token_hash"], ensure_schema=False)
         _event(conn, row, email, "confirmation_sent", reason)
+    elif (state, reason) == ("failed", "inline_rejected"):
+        # A known rejection is safe to retry even if the secondary audit fails.
+        conn.commit()
+        try:
+            with conn:
+                _event(conn, row, email, "confirmation_failed", reason)
+        except sqlite3.Error:
+            logger.warning("Inline confirmation rejection saved; audit event not recorded")
     elif state in {"failed", "uncertain"}:
         _event(conn, row, email, "confirmation_failed", reason)
     elif state == "retry":
