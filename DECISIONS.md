@@ -1,6 +1,15 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-05T22:20:49+01:00 - Bound HTML decompression before text decoding
+
+Read at most the wire limit plus one byte with HTTP auto-decoding disabled.
+Pass the same output ceiling into the gzip or deflate decoder and accept only
+one complete stream within the limit. Unlabelled gzip uses the same path.
+Refuse unsupported or stacked content encodings; do not retry an article URL.
+Detect character encoding separately so text decoding cannot start another
+decompression pass. No AI, model or budget changes.
+
 ## 2026-12-05T18:49:30+01:00 - Reconcile article downloads and AI spend admission
 
 Port the production public HTML helper, article extractor, spend guard, budget

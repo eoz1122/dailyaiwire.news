@@ -1,6 +1,8 @@
 """External lead downloads must not reach private networks or follow unsafe redirects."""
 
+import gzip
 import socket
+import zlib
 from unittest.mock import Mock
 
 import pytest
@@ -92,6 +94,52 @@ def test_network_failure_does_not_escape_into_fetcher(transport):
     pool.request.side_effect = public_fetch.urllib3.exceptions.HTTPError("unavailable")
     assert public_fetch.fetch_public_html("https://example.com/") is None
     pool.close.assert_called_once()
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", None], ids=["gzip", "deflate", "unlabelled-gzip"])
+@pytest.mark.parametrize("size", [64, 65], ids=["at-limit", "over-limit"])
+def test_compressed_html_respects_decoded_limit(transport, monkeypatch, encoding, size):
+    fetch, _, pool = transport
+    monkeypatch.setattr(fetch, "MAX_HTML_BYTES", 64)
+    html = b"<p>" + b"x" * (size - 7) + b"</p>"
+    wire = zlib.compress(html) if encoding == "deflate" else gzip.compress(html)
+    headers = {"Content-Encoding": encoding} if encoding else {}
+    reply = response(body=wire, **headers)
+    pool.request.return_value = reply
+    make_decoder = zlib.decompressobj
+    decodes = Mock()
+
+    def observe_decoder(window):
+        decoder = make_decoder(window)
+
+        class ObservedDecoder:
+            def decompress(self, data, max_length=0):
+                decodes(max_length)
+                return decoder.decompress(data, max_length)
+
+            def __getattr__(self, name):
+                return getattr(decoder, name)
+
+        return ObservedDecoder()
+
+    monkeypatch.setattr(zlib, "decompressobj", observe_decoder)
+    assert len(wire) < 64
+    assert fetch.fetch_public_html("https://example.com/") == (html.decode() if size == 64 else None)
+    decodes.assert_called_once_with(65)
+    reply.read.assert_called_once_with(65, decode_content=False)
+    reply.close.assert_called_once()
+
+
+@pytest.mark.parametrize("wire, encoding", [
+    (gzip.compress(b"hello")[:-1], "gzip"),
+    (gzip.compress(b"hello") + gzip.compress(b"world"), "gzip"),
+    (b"hello", "br"),
+    (b"hello", "gzip, deflate"),
+], ids=["truncated", "second-member", "unsupported", "stacked"])
+def test_rejects_incomplete_trailing_or_unsupported_compression(transport, wire, encoding):
+    fetch, _, pool = transport
+    pool.request.return_value = response(body=wire, **{"Content-Encoding": encoding})
+    assert fetch.fetch_public_html("https://example.com/") is None
 
 
 def test_lead_extractor_uses_guard_for_article_and_contact_pages(monkeypatch):

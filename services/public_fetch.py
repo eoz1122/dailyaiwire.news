@@ -4,11 +4,12 @@ import ipaddress
 import logging
 import socket
 import ssl
+import zlib
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import certifi
 import urllib3
-from trafilatura.utils import decode_file
+from trafilatura.utils import detect_encoding
 
 logger = logging.getLogger(__name__)
 MAX_HTML_BYTES = 2 * 1024 * 1024
@@ -56,6 +57,35 @@ def _target(url):
     return parsed.scheme, hostname, port, authority, path, addresses[0]
 
 
+def _read_html(response):
+    encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+    if encoding not in {"identity", "gzip", "deflate"}:
+        return None
+    length = response.headers.get("Content-Length")
+    if length is not None and not 0 <= int(length) <= MAX_HTML_BYTES:
+        return None
+    body = response.read(MAX_HTML_BYTES + 1, decode_content=False)
+    if len(body) > MAX_HTML_BYTES:
+        return None
+
+    if encoding == "identity" and body.startswith(b"\x1f\x8b"):
+        encoding = "gzip"
+    if encoding != "identity":
+        window = zlib.MAX_WBITS + 16 if encoding == "gzip" else zlib.MAX_WBITS
+        decoder = zlib.decompressobj(window)
+        body = decoder.decompress(body, MAX_HTML_BYTES + 1)
+        if len(body) > MAX_HTML_BYTES or not decoder.eof or decoder.unused_data:
+            return None
+
+    # Charset detection only: never pass bounded bytes to an auto-decompressor.
+    for charset in detect_encoding(body):
+        try:
+            return body.decode(charset)
+        except (LookupError, UnicodeError):
+            continue
+    return body.decode("utf-8", errors="replace")
+
+
 def fetch_public_html(url):
     """Return HTML or None. Never use ambient proxies or automatically follow redirects."""
     current = url
@@ -79,7 +109,8 @@ def fetch_public_html(url):
                 pool = urllib3.HTTPConnectionPool(**options)
             response = pool.request(
                 "GET", path,
-                headers={"Host": authority, "User-Agent": "DailyAIWire/1.0", "Accept": "text/html,application/xhtml+xml"},
+                headers={"Host": authority, "User-Agent": "DailyAIWire/1.0",
+                         "Accept": "text/html,application/xhtml+xml", "Accept-Encoding": "gzip, deflate"},
                 redirect=False, retries=False, preload_content=False,
             )
             if response.status in {301, 302, 303, 307, 308}:
@@ -93,14 +124,8 @@ def fetch_public_html(url):
             content_type = response.headers.get("Content-Type", "text/html").split(";", 1)[0].strip().lower()
             if content_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
                 return None
-            length = response.headers.get("Content-Length")
-            if length is not None and int(length) > MAX_HTML_BYTES:
-                return None
-            body = response.read(MAX_HTML_BYTES + 1, decode_content=True)
-            if len(body) > MAX_HTML_BYTES:
-                return None
-            return decode_file(body)
-        except (ValueError, UnicodeError, OSError, urllib3.exceptions.HTTPError) as error:
+            return _read_html(response)
+        except (ValueError, UnicodeError, OSError, zlib.error, urllib3.exceptions.HTTPError) as error:
             logger.warning("External HTML fetch refused or unavailable (%s)", type(error).__name__)
             return None
         finally:
