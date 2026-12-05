@@ -1,6 +1,40 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-05T22:39:20+01:00 - Restore bounded raw HTTP DEFLATE support
+
+For Content-Encoding: deflate, try the zlib wrapper first. On a decoder error
+only, try raw DEFLATE against the same bytes without fetching again. Both
+formats use the same output ceiling during decompression and require one
+complete stream without trailing data. Never retry a size-limit refusal.
+
+## 2026-12-05T22:20:49+01:00 - Bound HTML decompression before text decoding
+
+Read at most the wire limit plus one byte with HTTP auto-decoding disabled.
+Pass the same output ceiling into the gzip or deflate decoder and accept only
+one complete stream within the limit. Unlabelled gzip uses the same path.
+Refuse unsupported or stacked content encodings; do not retry an article URL.
+Detect character encoding separately so text decoding cannot start another
+decompression pass. No AI, model or budget changes.
+
+## 2026-12-05T18:49:30+01:00 - Reconcile article downloads and AI spend admission
+
+Port the production public HTML helper, article extractor, spend guard, budget
+tracker and shared AI gateway onto GitHub main at baeb894. Route lead and
+contact downloads through the same helper. A refused article download must
+not start another downloader; batch preparation can still use the RSS summary.
+
+Use the production accounting functions required by the guard, not the
+unrelated VPS reporting UI. Reserve against daily and monthly headroom before
+each generation, including repair attempts. Ambiguous usage retains the
+reservation. Keep the existing model selection, budget defaults and the
+gateway's metadata-only logging for lead extraction.
+
+Verification uses synthetic SQLite databases, mock transports and a fake AI
+client with networking denied at OS level. This is a local reconciliation,
+not a release. Do not copy entire consumer files from this branch to the VPS.
+To discard the local change, keep main at baeb894; no VPS rollback is needed.
+
 ## 2026-12-05T02:22:51+01:00 - Preserve known inline rejections if auditing fails
 
 Commit an explicit inline rejection before recording its subscriber event.

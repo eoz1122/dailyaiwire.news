@@ -12,6 +12,7 @@ from logging_config import setup_logging
 import ai_config
 from db import DB_PATH
 from services.ai_gateway import AIGateway
+from services.ai_spend_guard import BudgetExhausted
 from services.ai_schemas import WeeklyNewsletterDraft
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -508,6 +509,9 @@ def generate_newsletter_draft(
         logger.info("📅 Status: DRAFT | Scheduled for: %s", scheduled_date.strftime('%Y-%m-%d %H:%M'))
         return newsletter_id
 
+    except BudgetExhausted as exc:
+        logger.warning("Weekly curation skipped; no draft saved: %s", exc)
+        return None
     except Exception as e:
         logger.error("❌ Failed to generate weekly wrap: %s", e, exc_info=True)
         raise

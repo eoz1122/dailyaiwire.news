@@ -1,21 +1,33 @@
 import json
 import os
 import logging
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timezone
+
+import db
+from services.ai_costs import estimate_gemini_cost, estimate_logged_ai_cost
 
 logger = logging.getLogger('budget')
 
 class BudgetTracker:
     """Track Gemini API usage and enforce monthly budget caps"""
-    
-    def __init__(self, budget_file="budget_tracker.json", monthly_cap_usd=10.0):
+
+    def __init__(
+        self,
+        budget_file="budget_tracker.json",
+        monthly_cap_usd=None,
+        daily_cap_usd=None,
+    ):
         self.budget_file = budget_file
-        self.monthly_cap = monthly_cap_usd
-        # Gemini 2.5 Flash pricing (Standard Rate — updated 2026-03-23)
-        # https://ai.google.dev/pricing
-        self.cost_per_1k_input_tokens = 0.00015    # $0.15 per 1M input tokens
-        self.cost_per_1k_output_tokens = 0.0006    # $0.60 per 1M output tokens
+        self.monthly_cap = float(
+            monthly_cap_usd
+            if monthly_cap_usd is not None
+            else os.getenv("MONTHLY_BUDGET_USD", "10.0")
+        )
+        self.daily_cap = float(
+            daily_cap_usd
+            if daily_cap_usd is not None
+            else os.getenv("DAILY_BUDGET_USD", "1.50")
+        )
         self.load_usage()
     
     def load_usage(self):
@@ -63,29 +75,75 @@ class BudgetTracker:
             }
             self.save_usage()
     
-    def can_make_request(self, estimated_tokens=5000):
-        """Check if we're under budget before making a request"""
+    def can_make_request(
+        self,
+        estimated_tokens=5000,
+        *,
+        estimated_output_tokens=0,
+        estimated_thoughts_tokens=0,
+        model_name="gemini-2.5-flash",
+    ):
+        """Check canonical logged spend plus the projected request cost."""
         self.reset_if_new_month()
-        self.reset_if_new_day() # Reset daily counter if needed
-        
-        # Estimate cost (conservative estimate)
-        estimated_cost = (estimated_tokens / 1000) * self.cost_per_1k_input_tokens * 2
-        projected_total = self.data["total_spent"] + estimated_cost
-        
+        self.reset_if_new_day()
+
+        projected_cost = estimate_gemini_cost(
+            model_name,
+            prompt_tokens=estimated_tokens,
+            output_tokens=estimated_output_tokens,
+            thoughts_tokens=estimated_thoughts_tokens,
+        )
+        if projected_cost is None:
+            logger.warning(
+                "Unknown model pricing for %s; using Gemini 2.5 Flash as the budget fallback.",
+                model_name,
+            )
+            projected_cost = estimate_gemini_cost(
+                "gemini-2.5-flash",
+                prompt_tokens=estimated_tokens,
+                output_tokens=estimated_output_tokens,
+                thoughts_tokens=estimated_thoughts_tokens,
+            ) or 0.0
+
+        try:
+            now = datetime.now(timezone.utc)
+            conn = db.get_db_connection(timeout=10)
+            try:
+                monthly_spent, _ = estimate_logged_ai_cost(
+                    conn,
+                    timestamp_prefix=now.strftime("%Y-%m"),
+                    fallback_model="gemini-2.5-flash",
+                )
+                daily_spent, _ = estimate_logged_ai_cost(
+                    conn,
+                    timestamp_prefix=now.strftime("%Y-%m-%d"),
+                    fallback_model="gemini-2.5-flash",
+                )
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.warning(
+                "Canonical budget lookup failed; using legacy fallback ledger: %s",
+                exc,
+            )
+            monthly_spent = float(self.data.get("total_spent", 0.0) or 0.0)
+            daily_spent = float(self.data.get("daily_spent", 0.0) or 0.0)
+
+        projected_total = monthly_spent + projected_cost
+
         # 1. Check Monthly Cap
         if projected_total > self.monthly_cap:
             logger.warning("🚨 MONTHLY BUDGET CAP REACHED!")
-            logger.warning("   Current spend: $%.4f", self.data['total_spent'])
+            logger.warning("   Current estimated spend: $%.4f", monthly_spent)
             logger.warning("   Monthly cap: $%.2f", self.monthly_cap)
             return False
-            
-        # 2. Check Daily Safety Cap ($1.50/day hard limit)
-        daily_cap = 1.50
-        projected_daily = self.data.get("daily_spent", 0.0) + estimated_cost
-        if projected_daily > daily_cap:
-             logger.warning("🚨 DAILY SPEND LIMIT REACHED ($%s)!", daily_cap)
-             logger.warning("   Today's spend: $%.4f", self.data['daily_spent'])
-             return False
+
+        # 2. Check Daily Safety Cap
+        projected_daily = daily_spent + projected_cost
+        if projected_daily > self.daily_cap:
+            logger.warning("🚨 DAILY SPEND LIMIT REACHED ($%s)!", self.daily_cap)
+            logger.warning("   Today's estimated spend: $%.4f", daily_spent)
+            return False
         
         return True
 
@@ -98,19 +156,46 @@ class BudgetTracker:
             self.data["daily_spent"] = 0.0
             self.save_usage()
     
-    def log_request(self, input_tokens=0, output_tokens=0, category="Uncategorized"):
-        """Log a completed API request with category tracking (Atomic Refresh)"""
+    def log_request(
+        self,
+        input_tokens=0,
+        output_tokens=0,
+        category="Uncategorized",
+        *,
+        thoughts_tokens=0,
+        cached_input_tokens=0,
+        model_name="gemini-2.5-flash",
+    ):
+        """Maintain the legacy fallback ledger using current model pricing."""
+        input_tokens = max(0, int(input_tokens or 0))
+        output_tokens = max(0, int(output_tokens or 0))
+        thoughts_tokens = max(0, int(thoughts_tokens or 0))
+        cached_input_tokens = max(0, int(cached_input_tokens or 0))
+
         # Reload to ensure we have latest data from other processes
         self.load_usage()
         self.reset_if_new_month()
         
-        cost = (input_tokens / 1000 * self.cost_per_1k_input_tokens + 
-                output_tokens / 1000 * self.cost_per_1k_output_tokens)
+        cost = estimate_gemini_cost(
+            model_name,
+            prompt_tokens=input_tokens,
+            output_tokens=output_tokens,
+            thoughts_tokens=thoughts_tokens,
+            cached_input_tokens=cached_input_tokens,
+        )
+        if cost is None:
+            cost = estimate_gemini_cost(
+                "gemini-2.5-flash",
+                prompt_tokens=input_tokens,
+                output_tokens=output_tokens,
+                thoughts_tokens=thoughts_tokens,
+                cached_input_tokens=cached_input_tokens,
+            ) or 0.0
         
         self.data["total_spent"] += cost
         self.data["daily_spent"] = self.data.get("daily_spent", 0.0) + cost
         self.data["requests"] += 1
-        self.data["tokens_used"] += (input_tokens + output_tokens)
+        self.data["tokens_used"] += input_tokens + output_tokens + thoughts_tokens
         
         # Ensure breakdown exists
         if "breakdown" not in self.data:
