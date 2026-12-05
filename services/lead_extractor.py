@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from budget_tracker import BudgetTracker
+from services.public_fetch import fetch_public_html
 from logging_config import setup_logging
 
 import db
@@ -76,7 +77,7 @@ class LeadExtractor:
 
         # 2. Fetch Content
         logger.info("🕵️ Investigating potential lead: %s", url)
-        downloaded = trafilatura.fetch_url(url)
+        downloaded = fetch_public_html(url)
         if not downloaded:
             return
 
@@ -168,7 +169,7 @@ class LeadExtractor:
             target_url = urljoin(base_domain, path)
             try:
                 # Quick fetch
-                downloaded = trafilatura.fetch_url(target_url)
+                downloaded = fetch_public_html(target_url)
                 if downloaded:
                     text = trafilatura.extract(downloaded)
                     if not text: continue

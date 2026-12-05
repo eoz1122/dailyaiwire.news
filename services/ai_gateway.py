@@ -14,6 +14,8 @@ from google.genai import types
 from pydantic import TypeAdapter
 
 import db
+from services.ai_costs import estimate_gemini_cost
+from services.ai_spend_guard import reserve
 
 
 logger = logging.getLogger('ai_gateway')
@@ -73,11 +75,12 @@ def _write_ai_log_fallback(
     *,
     model_name: str,
     prompt_type: str,
-    prompt_text: str,
-    response_text: str,
+    prompt_char_count: int,
+    response_char_count: int,
     request_status: str,
     usage_counts: dict[str, Optional[int]],
     db_error: str,
+    reservation: int,
 ) -> None:
     fallback_path = _fallback_log_path()
     os.makedirs(os.path.dirname(fallback_path), exist_ok=True)
@@ -87,13 +90,14 @@ def _write_ai_log_fallback(
         "model": model_name,
         "prompt_type": prompt_type,
         "request_status": request_status,
+        "spend_reservation_id": reservation,
         "prompt_tokens": usage_counts["prompt_tokens"],
         "output_tokens": usage_counts["output_tokens"],
         "thoughts_tokens": usage_counts["thoughts_tokens"],
         "cached_input_tokens": usage_counts["cached_input_tokens"],
         "total_tokens": usage_counts["total_tokens"],
-        "prompt_char_count": len(prompt_text or ""),
-        "response_char_count": len(response_text or ""),
+        "prompt_char_count": prompt_char_count,
+        "response_char_count": response_char_count,
         "db_error": db_error,
     }
 
@@ -205,7 +209,13 @@ class AIGateway:
         if timeout_ms is not None:
             config_data.setdefault("http_options", types.HttpOptions(timeout=timeout_ms))
 
-        return types.GenerateContentConfig(**config_data)
+        config = types.GenerateContentConfig(**config_data)
+        if config.http_options is None:
+            config.http_options = types.HttpOptions()
+        # A transport retry would bypass the next budget admission.
+        config.http_options.retry_options = types.HttpRetryOptions(attempts=1)
+        config.automatic_function_calling = types.AutomaticFunctionCallingConfig(disable=True)
+        return config
 
     def generate_structured(
         self,
@@ -216,27 +226,7 @@ class AIGateway:
         request_options: Optional[dict[str, Any]] = None,
         generation_config: Optional[dict[str, Any]] = None,
     ):
-        response = None
-        raw_text = ""
-        try:
-            response, raw_text = self._generate(
-                prompt,
-                request_options=request_options,
-                generation_config=generation_config,
-            )
-            payload = json.loads(_strip_markdown_fences(raw_text))
-            validated = TypeAdapter(schema).validate_python(payload)
-            self._log_interaction(prompt_type, prompt, raw_text, response, error_text=None)
-            return validated, response
-        except Exception as exc:
-            self._log_interaction(
-                prompt_type,
-                prompt,
-                raw_text,
-                response,
-                error_text=str(exc),
-            )
-            raise
+        return self._generate(prompt, prompt_type, request_options, generation_config, schema)
 
     def generate_text(
         self,
@@ -246,33 +236,27 @@ class AIGateway:
         request_options: Optional[dict[str, Any]] = None,
         generation_config: Optional[dict[str, Any]] = None,
     ):
-        response = None
-        raw_text = ""
-        try:
-            response, raw_text = self._generate(
-                prompt,
-                request_options=request_options,
-                generation_config=generation_config,
-            )
-            self._log_interaction(prompt_type, prompt, raw_text, response, error_text=None)
-            return raw_text, response
-        except Exception as exc:
-            self._log_interaction(prompt_type, prompt, raw_text, response, error_text=str(exc))
-            raise
+        return self._generate(prompt, prompt_type, request_options, generation_config)
 
-    def _generate(
-        self,
-        prompt: str,
-        *,
-        request_options: Optional[dict[str, Any]],
-        generation_config: Optional[dict[str, Any]],
-    ):
-        response = self.client.models.generate_content(
-            model=self.model_name,
-            contents=prompt,
-            config=self._build_config(generation_config, request_options),
-        )
-        return response, getattr(response, 'text', '') or ''
+    def _generate(self, prompt, prompt_type, request_options, generation_config, schema=None):
+        config = self._build_config(generation_config, request_options)
+        reservation = reserve(self.model_name, prompt, config)
+        response, raw_text, error = None, "", None
+        try:
+            response = self.client.models.generate_content(
+                model=self.model_name, contents=prompt, config=config
+            )
+            raw_text = getattr(response, "text", "") or ""
+            result = raw_text if schema is None else TypeAdapter(schema).validate_python(
+                json.loads(_strip_markdown_fences(raw_text))
+            )
+            return result, response
+        except Exception as exc:
+            error = str(exc)
+            raise
+        finally:
+            self._log_interaction(prompt_type, prompt, raw_text, response,
+                                  error_text=error, reservation=reservation)
 
     def _log_interaction(
         self,
@@ -282,13 +266,24 @@ class AIGateway:
         response: Any,
         *,
         error_text: Optional[str],
+        reservation: int,
     ) -> None:
         usage_counts = _extract_usage_counts(response)
-        stored_response = response_text
-        if error_text:
+        metadata_only = prompt_type == "lead_extraction"
+        prompt_chars = len(prompt_text or "")
+        response_chars = len(response_text or "")
+        stored_response = None if metadata_only else response_text
+        if error_text and not metadata_only:
             stored_response = f"ERROR: {error_text}\n\n{response_text}"
 
         request_status = "ERROR" if error_text else "SUCCESS"
+        estimated_cost = estimate_gemini_cost(
+            self.model_name,
+            prompt_tokens=usage_counts["prompt_tokens"],
+            output_tokens=usage_counts["output_tokens"],
+            thoughts_tokens=usage_counts["thoughts_tokens"],
+            cached_input_tokens=usage_counts["cached_input_tokens"],
+        )
         conn = None
         try:
             timeout = float(os.getenv("AI_LOG_DB_TIMEOUT_SECONDS", "30"))
@@ -318,34 +313,48 @@ class AIGateway:
                 (
                     self.model_name,
                     prompt_type,
-                    prompt_text,
+                    None if metadata_only else prompt_text,
                     stored_response,
-                    float(usage_counts["total_tokens"]) if usage_counts["total_tokens"] is not None else None,
+                    estimated_cost,
                     usage_counts["prompt_tokens"],
                     usage_counts["output_tokens"],
                     usage_counts["thoughts_tokens"],
                     usage_counts["total_tokens"],
                     usage_counts["cached_input_tokens"],
-                    len(prompt_text or ""),
-                    len(response_text or ""),
+                    prompt_chars,
+                    response_chars,
                     request_status,
                 ),
             )
+            # Commit the receipt and release the hold together. Unknown usage
+            # or failed accounting must not free headroom for a retry.
+            usage = getattr(response, "usage_metadata", None)
+            accounted = sum(usage_counts[k] for k in ("prompt_tokens", "output_tokens", "thoughts_tokens"))
+            if (getattr(usage, "prompt_token_count", None) is not None
+                    and getattr(usage, "candidates_token_count", None) is not None
+                    and accounted > 0 and usage_counts["total_tokens"] == accounted):
+                cur.execute("DELETE FROM ai_spend_reservations WHERE id = ?", (reservation,))
+            else:
+                cur.execute("UPDATE ai_spend_reservations SET closed_day = date('now') WHERE id = ?",
+                            (reservation,))
             conn.commit()
         except Exception as exc:
+            db_error = type(exc).__name__ if metadata_only else str(exc)
             try:
                 _write_ai_log_fallback(
                     model_name=self.model_name,
                     prompt_type=prompt_type,
-                    prompt_text=prompt_text,
-                    response_text=response_text,
+                    prompt_char_count=prompt_chars,
+                    response_char_count=response_chars,
                     request_status=request_status,
                     usage_counts=usage_counts,
-                    db_error=str(exc),
+                    db_error=db_error,
+                    reservation=reservation,
                 )
             except Exception as fallback_exc:
-                self.logger.warning("Failed to write ai_logs fallback entry: %s", fallback_exc)
-            self.logger.warning("Failed to write ai_logs entry: %s", exc)
+                fallback_error = type(fallback_exc).__name__ if metadata_only else str(fallback_exc)
+                self.logger.warning("Failed to write ai_logs fallback entry: %s", fallback_error)
+            self.logger.warning("Failed to write ai_logs entry: %s", db_error)
         finally:
             if conn is not None:
                 conn.close()

@@ -12,7 +12,7 @@ import db
 from fetcher import ai_processor
 import remove_duplicates
 import services.lead_extractor as lead_extractor_module
-from services.ai_gateway import AIGateway
+from services.ai_gateway import AIGateway, ensure_ai_logs_schema
 from services.ai_schemas import (
     ArticleTriageDecision,
     DuplicatePair,
@@ -82,7 +82,20 @@ def _patch_fake_genai_client(monkeypatch, response_text: str):
     return calls
 
 
-def test_ai_gateway_validates_structured_json(monkeypatch):
+@pytest.fixture
+def gateway_ledger(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "gateway.db"))
+    monkeypatch.setenv("DAILY_BUDGET_USD", "1")
+    monkeypatch.setenv("MONTHLY_BUDGET_USD", "10")
+    conn = sqlite3.connect(db.DB_PATH)
+    try:
+        ensure_ai_logs_schema(conn.cursor())
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_ai_gateway_validates_structured_json(monkeypatch, gateway_ledger):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     calls = _patch_fake_genai_client(
         monkeypatch,
@@ -90,7 +103,7 @@ def test_ai_gateway_validates_structured_json(monkeypatch):
     )
 
     gateway = AIGateway(
-        "gemini-test",
+        "gemini-2.5-flash-lite",
         system_instruction="system",
         generation_config={"response_mime_type": "application/json"},
         thinking_budget=0,
@@ -104,7 +117,7 @@ def test_ai_gateway_validates_structured_json(monkeypatch):
 
     assert result.company_name == "Acme AI"
     assert result.email == "team@acme.ai"
-    assert calls[0]["model"] == "gemini-test"
+    assert calls[0]["model"] == "gemini-2.5-flash-lite"
     assert calls[0]["contents"] == "extract"
     assert calls[0]["config"].system_instruction == "system"
     assert calls[0]["config"].response_mime_type == "application/json"
@@ -116,17 +129,17 @@ def test_ai_gateway_validates_structured_json(monkeypatch):
         "SELECT prompt_type, model FROM ai_logs WHERE prompt_type = 'test_lead_extraction' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     conn.close()
-    assert row == ("test_lead_extraction", "gemini-test")
+    assert row == ("test_lead_extraction", "gemini-2.5-flash-lite")
 
 
-def test_ai_gateway_logs_total_tokens_including_thoughts(monkeypatch):
+def test_ai_gateway_logs_estimated_cost_in_dollars(monkeypatch, gateway_ledger):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     _patch_fake_genai_client(
         monkeypatch,
         '{"company_name":"Acme AI","email":"team@acme.ai","confidence":88,"product_value":"HIGH_VALUE","reason":"Clear enterprise fit"}',
     )
 
-    gateway = AIGateway("gemini-test")
+    gateway = AIGateway("gemini-2.5-flash")
     gateway.generate_structured(
         "extract",
         LeadExtractionResult,
@@ -139,17 +152,17 @@ def test_ai_gateway_logs_total_tokens_including_thoughts(monkeypatch):
     ).fetchone()
     conn.close()
 
-    assert row == (35.0,)
+    assert row == (0.00006442,)
 
 
-def test_ai_gateway_logs_detailed_usage_columns(monkeypatch):
+def test_ai_gateway_logs_detailed_usage_columns(monkeypatch, gateway_ledger):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     _patch_fake_genai_client(
         monkeypatch,
         '{"company_name":"Acme AI","email":"team@acme.ai","confidence":88,"product_value":"HIGH_VALUE","reason":"Clear enterprise fit"}',
     )
 
-    gateway = AIGateway("gemini-test")
+    gateway = AIGateway("gemini-2.5-flash-lite")
     gateway.generate_structured(
         "extract this lead",
         LeadExtractionResult,
@@ -179,23 +192,27 @@ def test_ai_gateway_logs_detailed_usage_columns(monkeypatch):
     assert row == (10, 5, 20, 35, 4, len("extract this lead"), 126, "SUCCESS")
 
 
-def test_ai_gateway_writes_fallback_when_db_logging_fails(monkeypatch, tmp_path):
+def test_ai_gateway_writes_fallback_when_db_logging_fails(monkeypatch, tmp_path, gateway_ledger):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     fallback_path = tmp_path / "ai_logs_fallback.jsonl"
     monkeypatch.setenv("AI_LOG_FALLBACK_PATH", str(fallback_path))
-    _patch_fake_genai_client(
+    calls = _patch_fake_genai_client(
         monkeypatch,
         '{"company_name":"Acme AI","email":"team@acme.ai","confidence":88,"product_value":"HIGH_VALUE","reason":"Clear enterprise fit"}',
     )
 
     from services import ai_gateway as gateway_module
 
+    connect = gateway_module.db.get_db_connection
+
     def fail_connection(*, timeout):
-        raise sqlite3.OperationalError("database is locked")
+        if calls:
+            raise sqlite3.OperationalError("database is locked")
+        return connect(timeout=timeout)
 
     monkeypatch.setattr(gateway_module.db, "get_db_connection", fail_connection)
 
-    gateway = AIGateway("gemini-test")
+    gateway = AIGateway("gemini-2.5-flash-lite")
     gateway.generate_structured(
         "extract this lead",
         LeadExtractionResult,
@@ -203,7 +220,7 @@ def test_ai_gateway_writes_fallback_when_db_logging_fails(monkeypatch, tmp_path)
     )
 
     record = json.loads(fallback_path.read_text(encoding="utf-8").strip())
-    assert record["model"] == "gemini-test"
+    assert record["model"] == "gemini-2.5-flash-lite"
     assert record["prompt_type"] == "test_fallback_token_logging"
     assert record["request_status"] == "SUCCESS"
     assert record["prompt_tokens"] == 10

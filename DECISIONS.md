@@ -1,6 +1,24 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-05T18:49:30+01:00 - Reconcile article downloads and AI spend admission
+
+Port the production public HTML helper, article extractor, spend guard, budget
+tracker and shared AI gateway onto GitHub main at baeb894. Route lead and
+contact downloads through the same helper. A refused article download must
+not start another downloader; batch preparation can still use the RSS summary.
+
+Use the production accounting functions required by the guard, not the
+unrelated VPS reporting UI. Reserve against daily and monthly headroom before
+each generation, including repair attempts. Ambiguous usage retains the
+reservation. Keep the existing model selection, budget defaults and the
+gateway's metadata-only logging for lead extraction.
+
+Verification uses synthetic SQLite databases, mock transports and a fake AI
+client with networking denied at OS level. This is a local reconciliation,
+not a release. Do not copy entire consumer files from this branch to the VPS.
+To discard the local change, keep main at baeb894; no VPS rollback is needed.
+
 ## 2026-12-05T02:22:51+01:00 - Preserve known inline rejections if auditing fails
 
 Commit an explicit inline rejection before recording its subscriber event.
