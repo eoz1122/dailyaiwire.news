@@ -1,6 +1,18 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-06T01:32:15+01:00 - Reconcile R10 lead diagnostics onto main
+
+Port the log-only changes from the verified VPS candidate 0af5e8b. In the
+lead extractor and its two fetcher handoffs, log the outcome, numeric score
+or exception type rather than the address, URL, title or exception contents.
+The lead table remains the intended destination for the detected contact.
+Do not delete historical records or change capture, fetching, or model selection.
+
+The shared gateway already matches the R10 candidate at base dfeda04. Its
+lead-specific metadata-only database and fallback records are covered by
+synthetic offline regression tests; no gateway change is needed.
+
 ## 2026-12-05T22:39:20+01:00 - Restore bounded raw HTTP DEFLATE support
 
 For Content-Encoding: deflate, try the zlib wrapper first. On a decoder error

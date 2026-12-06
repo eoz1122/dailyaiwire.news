@@ -306,14 +306,14 @@ def save_to_db(processed_articles: List[Dict], original_batch: List[Dict], distr
                 elif compass_score >= 0.55:
                     logger.info("🧭 Compass: REVIEW (%s) — '%s'", compass_score, art.get('headline'))
                 else:
-                    logger.info("🧭 Compass: LOW MATCH (%s) — '%s' → Auto-kill candidate", compass_score, art.get('headline'))
+                    logger.info("Routing low compass match to lead extraction (score: %s)", compass_score)
                     try:
                         from services.lead_extractor import LeadExtractor
                         lead_extractor = LeadExtractor()
                         lead_extractor.extract_and_log(original.get('link', ''), art.get('headline', ''))
                         logger.info("🥋 Iron Judo: Low-compass article routed to leads.")
                     except Exception as le:
-                        logger.warning("   ⚠️ Lead extraction failed: %s", le)
+                        logger.warning("Lead extraction failed (%s)", type(le).__name__)
                     continue
         except ImportError:
             logger.debug("Embedding service not installed — skipping compass scoring")
