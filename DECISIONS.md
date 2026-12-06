@@ -1,6 +1,19 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-06T23:49:04+01:00 - Use the limiter's normalized address for analytics
+
+Use Flask-Limiter's `get_remote_address` for both public and API analytics.
+It reads Flask's post-middleware `request.remote_addr` and defaults to
+loopback when absent. Do not select forwarding headers again in the routes.
+The direct, single-proxy and multi-proxy regression cases check agreement,
+not whether the deployed ingress has the correct trusted peers.
+
+No proxy hop counts, rate limits, hashing algorithms or historical records
+change. On a future rollout, existing and new deduplication keys may differ
+for some requests across the transition. Revert this commit to restore the
+prior application behavior; verify the ingress separately before deployment.
+
 ## 2026-12-06T21:31:11+01:00 - Require pinned BGE semantic tests in CI
 
 Prepare the CPU inference files for BAAI/bge-large-en-v1.5 revision

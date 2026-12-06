@@ -10,6 +10,7 @@ import logging
 import os
 
 from flask import Blueprint, jsonify, request, Response
+from flask_limiter.util import get_remote_address as _extract_client_ip
 from flask_login import current_user
 
 from extensions import csrf, limiter
@@ -33,19 +34,6 @@ RESEND_WEBHOOK_MAX_BYTES = 256 * 1024
 BREVO_WEBHOOK_MAX_BYTES = 256 * 1024
 def _hash_value(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _extract_client_ip() -> str:
-    forwarded = request.headers.get('X-Forwarded-For', '')
-    if forwarded:
-        first = forwarded.split(',')[0].strip()
-        if first:
-            return first
-    real_ip = (request.headers.get('X-Real-IP') or '').strip()
-    if real_ip:
-        return real_ip
-    remote = (request.remote_addr or '').strip()
-    return remote or 'unknown'
 
 
 def _is_likely_bot(user_agent: str) -> bool:
