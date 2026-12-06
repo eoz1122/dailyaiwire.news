@@ -472,7 +472,15 @@ def api_intelligence_detail(slug):
     import json as _json
 
     conn = get_db_connection()
-    art = conn.execute('SELECT * FROM articles WHERE slug = ? AND is_published = 1', (slug,)).fetchone()
+    art = conn.execute(
+        """SELECT id, slug, title, image, social_image, category, gist,
+                  why_it_matters, bull_case, bear_case, key_details, eli5,
+                  deep_analysis, source, source_url, published_at, narration_script,
+                  thought_provoking_question, importance_score, original_author,
+                  hashtags, design_tokens
+           FROM articles WHERE slug = ? AND is_published = 1""",
+        (slug,),
+    ).fetchone()
     conn.close()
 
     if not art:
@@ -486,10 +494,6 @@ def api_intelligence_detail(slug):
             d[field] = _json.loads(d.get(field) or '[]')
         except Exception:
             d[field] = [] if field != 'design_tokens' else {}
-
-    # Remove internal fields
-    for internal in ['full_json', 'shared_on_x', 'shared_at', 'audio_male', 'audio_female']:
-        d.pop(internal, None)
 
     d['url'] = f"https://dailyaiwire.news/article/{d['slug']}"
 
