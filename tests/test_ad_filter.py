@@ -1,46 +1,73 @@
-"""
-Tests for Ad/Promotional Content Detection — DailyAIWire.news
-Validates the vector-based ad filter using embedding_service.score_ad_likelihood().
+"""Exercise real local vector operations without downloading an embedding model."""
+import hashlib
+import os
+from pathlib import Path
 
-NOTE: These tests require qdrant_client and sentence_transformers (VPS deps).
-They will skip automatically when run locally without those packages.
-"""
+import numpy as np
 import pytest
 
-# Skip entire module if VPS dependencies aren't installed
-pytest.importorskip("qdrant_client", reason="qdrant_client not installed (VPS-only)")
-pytest.importorskip("sentence_transformers", reason="sentence_transformers not installed (VPS-only)")
+import embedding_service as service
 
 
-# ── Test the ad-reference seeder ────────────────────────────────────
+@pytest.fixture
+def fake_embeddings(monkeypatch):
+    class OfflineEncoder:
+        def encode(self, texts, **_):
+            def vector(text):
+                data = hashlib.shake_256(text.encode()).digest(service.EMBEDDING_DIM)
+                values = np.frombuffer(data, dtype=np.uint8).astype(np.float32) - 127.5
+                return values / np.linalg.norm(values)
 
-class TestAdReferenceSeed:
-    """Verify ad-reference vectors can be seeded and collection stats update."""
+            return np.stack([vector(text) for text in texts])
 
-    def test_seed_populates_collection(self):
-        """seed_ad_references() should return count > 0."""
-        from embedding_service import seed_ad_references
-        count = seed_ad_references()
-        assert count >= 30, f"Expected >= 30 ad-reference vectors, got {count}"
-
-    def test_collection_stats_include_ad_count(self):
-        """get_collection_stats() should report ad_reference_vectors."""
-        from embedding_service import get_collection_stats
-        stats = get_collection_stats()
-        assert "ad_reference_vectors" in stats
-        assert stats["ad_reference_vectors"] >= 30
+    monkeypatch.setattr(service, "_model", OfflineEncoder())
 
 
-# ── Test promotional content detection ──────────────────────────────
+def test_seeding_is_idempotent_and_stats_are_local(fake_embeddings):
+    assert service.get_collection_stats()["ad_reference_vectors"] == 0
+    count = len(service._AD_REFERENCE_TEXTS)
+    assert count >= 30
+    assert service.seed_ad_references() == service.seed_ad_references() == count
+    stats = service.get_collection_stats()
+    assert stats["ad_reference_vectors"] == count
+    assert stats["total_vectors"] == 0
+
+
+def test_scoring_uses_nearest_reference_and_threshold(fake_embeddings):
+    service.seed_ad_references()
+    assert service.score_ad_likelihood(service._AD_REFERENCE_TEXTS[0], "") == pytest.approx(1)
+    assert service.score_ad_likelihood("Unrelated synthetic input", "") == 0
+
+
+def test_scoring_failure_returns_zero(fake_embeddings, monkeypatch):
+    service.seed_ad_references()
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("synthetic encoder failure")
+
+    monkeypatch.setattr(service, "embed_texts", unavailable)
+    assert service.score_ad_likelihood("Offline example", "") == 0
+
+
+@pytest.fixture(scope="module")
+def local_semantic_model():
+    location = os.environ.get("DAILYAIWIRE_TEST_BGE_PATH")
+    if not location:
+        pytest.skip("Set DAILYAIWIRE_TEST_BGE_PATH to a local bge-large-en-v1.5 snapshot")
+    path = Path(location)
+    if not path.is_absolute() or not path.is_dir():
+        pytest.fail("DAILYAIWIRE_TEST_BGE_PATH must be an existing absolute directory")
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(str(path), device="cpu", local_files_only=True, trust_remote_code=False)
 
 class TestAdLikelihoodScoring:
     """Validate score_ad_likelihood() catches promo content and passes legit news."""
 
     @pytest.fixture(autouse=True)
-    def _seed(self):
-        """Ensure ad-reference collection is populated before tests."""
-        from embedding_service import seed_ad_references
-        seed_ad_references()
+    def _seed(self, local_semantic_model, monkeypatch):
+        monkeypatch.setattr(service, "_model", local_semantic_model)
+        service.seed_ad_references()
 
     def test_obvious_ad_scores_high(self):
         """A single-product feature announcement should score >= 0.65."""
@@ -91,10 +118,3 @@ class TestAdLikelihoodScoring:
             "The acquisition signals growing competition for AI talent and computing resources."
         )
         assert score < 0.60, f"Expected ad score < 0.60 for acquisition news, got {score}"
-
-    def test_graceful_failure_returns_zero(self):
-        """On any internal error, score_ad_likelihood should return 0.0."""
-        from embedding_service import score_ad_likelihood
-        # Empty inputs should not crash
-        score = score_ad_likelihood("", "", "")
-        assert score >= 0.0  # Just verify it doesn't raise
