@@ -219,11 +219,11 @@ def process_batch(batch: List[Dict]):
             log_processing_attempt(item['link'], status="REDIRECT_TO_LEAD_GEN")
 
             # --- IRON JUDO LOGIC ---
-            logger.info("🥋 Iron Judo: Redirecting potential spam to Lead Extractor: %s", item['title'])
+            logger.info("Routing potential spam to lead extraction")
             try:
                 lead_extractor.extract_and_log(item['link'], item['title'])
             except Exception as e:
-                logger.warning("   ⚠️ Lead Extraction Failed: %s", e)
+                logger.warning("Lead extraction failed (%s)", type(e).__name__)
             # -----------------------
 
             continue

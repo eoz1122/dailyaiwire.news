@@ -56,12 +56,12 @@ class LeadExtractor:
         # Check Keywords
         for k in keywords:
             if re.search(k, content_lower):
-                logger.debug("🎯 Heuristic Hit: '%s' found in %s", k, url)
+                logger.debug("Commercial keyword matched: %s", k)
                 return True
 
         # Check Emails
         if re.search(email_pattern, content_lower):
-            logger.debug("🎯 Heuristic Hit: Email pattern found in %s", url)
+            logger.debug("Contact pattern matched")
             return True
              
         return False
@@ -76,14 +76,14 @@ class LeadExtractor:
             return
 
         # 2. Fetch Content
-        logger.info("🕵️ Investigating potential lead: %s", url)
+        logger.info("Checking a potential lead")
         downloaded = fetch_public_html(url)
         if not downloaded:
             return
 
         # 3. Layer 1: Heuristic Filter (Cost: $0)
         if not self._cheap_heuristic_filter(downloaded, url):
-            logger.debug("Lead Extraction Pipeline: Failed Heuristic Check. Skipping LLM for %s", url)
+            logger.debug("Skipping lead without a commercial or contact signal")
             return
 
         # 4. Layer 2: LLM Extraction (Cost: Low)
@@ -135,22 +135,22 @@ class LeadExtractor:
 
             # --- DEEP CRAWL: If no email, check /contact or /about ---
             if not email or confidence < 40:
-                logger.debug("Searching for Contact Page on %s...", url)
+                logger.debug("Searching secondary contact pages")
                 email, secondary_source = self._hunt_for_contact_email(url)
                 if email:
-                    logger.info("🎯 Found email on secondary page: %s", email)
+                    logger.info("Secondary page supplied a contact")
                     confidence = 85  # Boost confidence if found on contact page
                     # Re-verify company name if needed, or keep existing
             # ---------------------------------------------------------
 
             if email:
-                logger.info("🤑 LEAD CAPTURED: %s (%s) - %s", company, email, value)
+                logger.info("Lead contact detected")
                 self._save_lead(url, source_title, company, email, confidence, value, reason)
             else:
-                logger.debug("No high-quality lead found (checked article + contact pages) for %s", url)
+                logger.debug("No qualifying lead found")
 
         except Exception as e:
-            logger.error("Extraction Error: %s", e, exc_info=True)
+            logger.error("Lead extraction failed (%s)", type(e).__name__)
 
     def _hunt_for_contact_email(self, original_url):
         """
@@ -197,7 +197,7 @@ class LeadExtractor:
             ''', (urlparse(url).netloc, url, company or title, email, score, value, reason))
             conn.commit()
         except sqlite3.IntegrityError:
-            logger.debug("Lead already exists for url: %s", url)
+            logger.debug("Lead already exists")
         except sqlite3.OperationalError:
             logger.error("⚠️ DB Error: Columns missing. Run migration script for leads table.")
         finally:
