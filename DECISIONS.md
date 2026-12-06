@@ -1,6 +1,15 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-06T21:31:11+01:00 - Require pinned BGE semantic tests in CI
+
+Prepare the CPU inference files for BAAI/bge-large-en-v1.5 revision
+`d4aa6901d3a41ba39fb536a557fa166f842b0e09` before pytest and cache them
+by revision. A cold CI cache needs access to Hugging Face at setup time;
+pytest loads the local model offline. Missing model configuration fails in
+CI. Local runs can still omit the snapshot, but then skip five semantic
+cases. This affects tests only and does not change the production encoder.
+
 ## 2026-12-06T18:26:23+01:00 - Reconcile R13 vector test isolation
 
 Port the test-only controls from `4fe7231` onto `ef445aa`. Each test gets a

@@ -49,17 +49,33 @@ def test_scoring_failure_returns_zero(fake_embeddings, monkeypatch):
     assert service.score_ad_likelihood("Offline example", "") == 0
 
 
-@pytest.fixture(scope="module")
-def local_semantic_model():
+def local_snapshot_path():
     location = os.environ.get("DAILYAIWIRE_TEST_BGE_PATH")
     if not location:
+        if os.environ.get("CI", "").lower() == "true":
+            pytest.fail("CI requires DAILYAIWIRE_TEST_BGE_PATH for the semantic ad tests")
         pytest.skip("Set DAILYAIWIRE_TEST_BGE_PATH to a local bge-large-en-v1.5 snapshot")
     path = Path(location)
     if not path.is_absolute() or not path.is_dir():
         pytest.fail("DAILYAIWIRE_TEST_BGE_PATH must be an existing absolute directory")
+    return path
+
+
+@pytest.fixture(scope="module")
+def local_semantic_model():
+    path = local_snapshot_path()
     from sentence_transformers import SentenceTransformer
 
     return SentenceTransformer(str(path), device="cpu", local_files_only=True, trust_remote_code=False)
+
+
+@pytest.mark.parametrize("ci,outcome", [("true", pytest.fail.Exception), ("", pytest.skip.Exception)])
+def test_missing_snapshot_policy(monkeypatch, ci, outcome):
+    monkeypatch.setenv("CI", ci)
+    monkeypatch.delenv("DAILYAIWIRE_TEST_BGE_PATH", raising=False)
+    with pytest.raises(outcome, match="DAILYAIWIRE_TEST_BGE_PATH"):
+        local_snapshot_path()
+
 
 class TestAdLikelihoodScoring:
     """Validate score_ad_likelihood() catches promo content and passes legit news."""
