@@ -6,6 +6,7 @@ Refactored from 1,967-line monolith on 2026-03-10.
 import os
 import secrets
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
@@ -55,7 +56,38 @@ csrf.init_app(app)
 limiter.init_app(app)
 
 # --- Auto-Migration on Startup ---
+def ensure_article_detail_columns(conn):
+    required = {
+        "social_image": "TEXT",
+        "narration_script": "TEXT",
+        "thought_provoking_question": "TEXT",
+        "importance_score": "INTEGER DEFAULT 50",
+        "original_author": "TEXT",
+        "hashtags": "TEXT",
+        "design_tokens": "TEXT",
+    }
+
+    def columns():
+        return {row[1] for row in conn.execute("PRAGMA table_info(articles)")}
+
+    existing = columns()
+    # The fetcher creates the base table on a fresh install.
+    if not existing or required.keys() <= existing:
+        return
+
+    # Recheck under the write lock in case another worker just migrated it.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = columns()
+        for field, definition in required.items():
+            if field not in existing:
+                conn.execute(f"ALTER TABLE articles ADD COLUMN {field} {definition}")
+
+
 def init_db_migrations():
+    # An existing article store must support the detail query before serving.
+    with closing(sqlite3.connect(DB_PATH)) as detail_conn:
+        ensure_article_detail_columns(detail_conn)
     try:
         conn = sqlite3.connect(DB_PATH)
 
@@ -104,12 +136,6 @@ def init_db_migrations():
         except sqlite3.OperationalError:
             logger.info("MIGRATION: Adding 'verified_views' column...")
             conn.execute('ALTER TABLE articles ADD COLUMN verified_views INTEGER DEFAULT 0')
-
-        try:
-            conn.execute('SELECT social_image FROM articles LIMIT 1')
-        except sqlite3.OperationalError:
-            logger.info("MIGRATION: Adding 'social_image' column...")
-            conn.execute('ALTER TABLE articles ADD COLUMN social_image TEXT')
 
         # 3b. View events for GA-comparable server-side analytics
         conn.execute('''CREATE TABLE IF NOT EXISTS article_view_events (

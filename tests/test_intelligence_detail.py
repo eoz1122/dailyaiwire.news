@@ -59,3 +59,30 @@ def test_unpublished_detail_uses_the_existing_not_found_response(client, article
     response = client.get(DETAIL)
     assert response.status_code == 404
     assert response.get_json() == {"error": "Article not found", "slug": "test-article-slug"}
+
+
+def test_web_startup_upgrades_legacy_detail_schema(client, article_db, monkeypatch):
+    import app as web
+
+    monkeypatch.setattr(web, "DB_PATH", str(article_db))
+    with closing(sqlite3.connect(article_db)) as conn, conn:
+        for field in ("social_image", "narration_script", "thought_provoking_question",
+                      "importance_score", "original_author", "hashtags", "design_tokens"):
+            conn.execute(f"ALTER TABLE articles DROP COLUMN {field}")
+        conn.execute("UPDATE articles SET is_published=0 WHERE slug='test-article-with-diagram'")
+
+    web.init_db_migrations()
+    response = client.get(DETAIL)
+    assert response.status_code == 200
+    data = response.get_json()
+    assert set(data) == PUBLIC_FIELDS
+    assert data["importance_score"] == 50
+    assert data["original_author"] is None
+    assert data["hashtags"] == []
+    assert data["title"] == "Test Article Title"
+    assert client.get("/api/intelligence/test-article-with-diagram").status_code == 404
+
+    with closing(sqlite3.connect(article_db)) as conn, conn:
+        conn.execute("UPDATE articles SET original_author='Recovered author' WHERE slug='test-article-slug'")
+    web.init_db_migrations()
+    assert client.get(DETAIL).get_json()["original_author"] == "Recovered author"

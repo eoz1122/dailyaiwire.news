@@ -1,6 +1,14 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-06T02:59:44+01:00 - Upgrade legacy public detail columns on web startup
+
+On an existing article store, add missing optional detail columns before
+serving, without waiting for a fetcher restart. Recheck under a SQLite write
+lock and apply all additions in one transaction. Preserve stored values and
+the public allowlist. Fresh database creation remains the fetcher's job.
+To roll back the web change, revert this commit; leave additive columns intact.
+
 ## 2026-12-06T01:57:54+01:00 - Reconcile the R11 public article detail contract
 
 Port the historical R11 query and its public field documentation onto main
