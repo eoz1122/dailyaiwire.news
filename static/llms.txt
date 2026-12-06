@@ -18,7 +18,9 @@
 ### Article Detail
 - Endpoint: `GET https://dailyaiwire.news/api/intelligence/{slug}`
 - Format: JSON
-- Returns: Full article with deep analysis, key details, and source attribution
+- Returns: Published article content, analysis, source attribution, presentation metadata and canonical URL.
+- Fields: id, slug, title, image, social_image, category, gist, why_it_matters, bull_case, bear_case, key_details, eli5, deep_analysis, source, source_url, published_at, narration_script, thought_provoking_question, importance_score, original_author, hashtags, design_tokens, url.
+- Storage, analytics and distribution fields are not part of this public response. Missing and unpublished articles return 404.
 
 ### Search
 - Endpoint: `GET https://dailyaiwire.news/api/search?q={query}`

@@ -1,6 +1,14 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-06T01:57:54+01:00 - Reconcile the R11 public article detail contract
+
+Port the historical R11 query and its public field documentation onto main
+at 60cb69a. Select editorial fields explicitly: adding a storage column does
+not add an API field. Preserve structured JSON values, the canonical URL and
+the published-only lookup. The feed and audio tracking routes are unchanged.
+Regression coverage uses a disposable database, not production articles.
+
 ## 2026-12-06T01:32:15+01:00 - Reconcile R10 lead diagnostics onto main
 
 Port the log-only changes from the verified VPS candidate 0af5e8b. In the
