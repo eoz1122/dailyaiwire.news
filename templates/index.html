@@ -451,7 +451,7 @@ Google Gemini.{% endif %}{% endblock %}
         <div class="relative homepage-carousel-track" id="carousel">
             {% for art in carousel_articles %}
             <div class="carousel-slide absolute inset-0 transition-opacity duration-700 {% if loop.index0 == 0 %}opacity-100 z-10{% else %}opacity-0 z-0 pointer-events-none{% endif %}"
-                data-index="{{ loop.index0 }}">
+                data-index="{{ loop.index0 }}"{% if not loop.first %} inert{% endif %}>
                 <a href="{% if art.is_editorial %}/lab/{{ art.slug }}{% else %}/article/{{ art.slug }}{% endif %}" class="block h-full relative">
                     <img {% if loop.index0 == 0 %}src="{{ art.image }}" fetchpriority="high" loading="eager" decoding="sync"{% else %}
                         src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="{{ art.image }}"
@@ -1010,13 +1010,19 @@ Google Gemini.{% endif %}{% endblock %}
 
     function showSlide(index) {
         ensureSlideImage(index);
+        const moveStoryFocus = Array.from(slides).some((slide, i) =>
+            i !== index && slide.contains(document.activeElement));
         slides.forEach((slide, i) => {
+            slide.inert = i !== index;
             slide.classList.toggle('opacity-100', i === index);
             slide.classList.toggle('z-10', i === index);
             slide.classList.toggle('opacity-0', i !== index);
             slide.classList.toggle('z-0', i !== index);
             slide.classList.toggle('pointer-events-none', i !== index);
         });
+        if (moveStoryFocus) {
+            slides[index].querySelector('a').focus({ preventScroll: true });
+        }
 
         indicators.forEach((indicator, i) => {
             indicator.classList.toggle('bg-white', i === index);
