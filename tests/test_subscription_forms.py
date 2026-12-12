@@ -116,7 +116,7 @@ def test_signup_token_is_session_bound_and_does_not_exempt_other_posts(protected
 
 def test_signup_refresh_script_is_included(protected_client):
     response = protected_client.get("/subscribe", base_url="https://localhost")
-    assert b'/static/subscribe-form.js?v=3' in response.data
+    assert b'/static/subscribe-form.js?v=4' in response.data
 
 
 def test_retry_page_can_complete_signup_without_javascript(protected_client):

@@ -795,7 +795,7 @@
     </div>
 
     {% if subscribe_turnstile_enabled %}<script src="/static/subscribe-turnstile.js?v=1" defer></script>{% endif %}
-    <script src="/static/subscribe-form.js?v=3" defer></script>
+    <script src="/static/subscribe-form.js?v=4" defer></script>
     <script nonce="{{ csp_nonce() }}">
         document.addEventListener('DOMContentLoaded', () => {
             const trackedForms = new WeakSet();

@@ -1,6 +1,17 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-12T22:34:00+01:00 - Count pre-submit signup stages without visitor records
+
+Record a browser-valid submit attempt and any failure preparing the native POST
+as two best-effort counters. Read with `SELECT day_utc, stage, total FROM
+signup_stage_counts ORDER BY day_utc, stage` on a read-only database connection.
+No historical backfill. These are attempts, not distinct people: clients can
+block or fabricate reports, and failed telemetry is not retried. A server-side
+rejection after the native POST is not a browser verification failure.
+Rollback is reverting the script, template references and counter endpoint;
+no subscriber schema changes or data deletion are needed.
+
 ## 2026-12-06T23:49:04+01:00 - Use the limiter's normalized address for analytics
 
 Use Flask-Limiter's `get_remote_address` for both public and API analytics.
