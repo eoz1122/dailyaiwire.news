@@ -25,6 +25,7 @@ const loadedInput = {value: mode === 'future_clock' ? '5000' : mode === 'invalid
 const status = {textContent: ''};
 let posts = 0, requests = 0, resolveRequest;
 const waits = [];
+const metrics = [];
 const form = {
   listeners: {},
   querySelector: selector => selector.includes('data-subscribe-turnstile') ? (mode.startsWith('turnstile_') ? {} : null) : selector.includes('csrf_token') ? input :
@@ -44,6 +45,10 @@ const context = {
   HTMLFormElement: {prototype: {submit() {posts++;}}},
   AbortController, setTimeout: (cb, ms) => {waits.push(ms); if(ms < 6000) cb(); return 1;}, clearTimeout() {},
   fetch: async (url, options) => {
+    if (url === '/api/subscribe-stage') {
+      metrics.push(options);
+      throw Error('diagnostic request failed');
+    }
     requests++;
     assert.equal(url, '/api/subscribe-token');
     assert.equal(options.credentials, 'same-origin');
@@ -63,6 +68,13 @@ vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), context);
     resolveRequest();
   }
   await first;
+  const failed = ['network_failure', 'invalid_token', 'turnstile_failure'].includes(mode);
+  assert.deepEqual(metrics.map(m => m.body), failed ? ['submit_attempted','verification_failed'] : ['submit_attempted']);
+  for (const m of metrics) {
+    assert.equal(m.credentials, 'omit');
+    assert.equal(m.referrerPolicy, 'origin');
+    assert.equal(m.keepalive, true);
+  }
   assert.equal(requests, 1);
   if (['network_failure', 'invalid_token', 'turnstile_failure'].includes(mode)) {
     assert.equal(posts, 0);

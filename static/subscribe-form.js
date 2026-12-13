@@ -3,6 +3,17 @@
     const pending = new WeakSet();
     const originalButtons = new WeakMap();
 
+    async function countStage(stage) {
+        try {
+            await fetch('/api/subscribe-stage', {
+                method: 'POST', body: stage, credentials: 'omit', mode: 'same-origin',
+                keepalive: true, referrerPolicy: 'origin', redirect: 'error',
+            });
+        } catch (_error) {
+            // Best effort only. Never retry a metric or interrupt signup.
+        }
+    }
+
     function restore(form) {
         (originalButtons.get(form) || []).forEach(([button, disabled]) => {
             button.disabled = disabled;
@@ -15,6 +26,7 @@
             event.preventDefault();
             if (pending.has(form)) return;
             pending.add(form);
+            void countStage('submit_attempted');
             const buttons = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"]'));
             originalButtons.set(form, buttons.map((button) => [button, button.disabled]));
             buttons.forEach((button) => { button.disabled = true; });
@@ -63,6 +75,7 @@
                 // Native submission avoids a second fetch that could duplicate an email send.
                 HTMLFormElement.prototype.submit.call(form);
             } catch (_error) {
+                void countStage('verification_failed');
                 status.textContent = 'We could not complete the signup security check. Please try again, or reload this page. No signup email was sent.';
                 restore(form);
             } finally {

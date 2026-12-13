@@ -2,14 +2,16 @@
 
 import logging
 import math
+import sqlite3
 import time
+from contextlib import closing
 
 from flask import Blueprint, current_app, g, jsonify, make_response, render_template, request
 from flask_wtf.csrf import CSRFError, generate_csrf
 from flask_limiter.errors import RateLimitExceeded
 
 from db import get_db_connection
-from extensions import limiter
+from extensions import csrf, limiter
 from routes.public import SUBSCRIBE_MIN_SECONDS
 from services.subscribers import normalize_subscribe_placement, record_subscriber_event
 from services.subscription_turnstile import turnstile_public_context
@@ -86,6 +88,30 @@ def _subscription_retry_response(status, message, retry_after):
     response.headers["Retry-After"] = str(retry_after)
     response.headers["X-Robots-Tag"] = "noindex, follow"
     return response
+
+
+@subscription_forms_bp.post("/api/subscribe-stage")
+@csrf.exempt
+@limiter.limit("30 per minute")
+def count_signup_stage():
+    # This counter must also work when CSRF refresh fails. No session is needed.
+    if request.headers.get("Origin") != request.host_url.rstrip("/"):
+        return "", 403
+    if request.mimetype != "text/plain" or not 0 < (request.content_length or 0) <= 32:
+        return "", 400
+    stage = request.get_data(cache=False)
+    if stage not in (b"submit_attempted", b"verification_failed"):
+        return "", 400
+    try:
+        with closing(get_db_connection(timeout=0)) as conn, conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS signup_stage_counts (
+                day_utc TEXT NOT NULL, stage TEXT NOT NULL, total INTEGER NOT NULL,
+                PRIMARY KEY(day_utc, stage))""")
+            conn.execute("""INSERT INTO signup_stage_counts VALUES(date('now'), ?, 1)
+                ON CONFLICT(day_utc, stage) DO UPDATE SET total=total+1""", (stage.decode("ascii"),))
+    except sqlite3.Error:
+        return "", 503
+    return "", 204
 
 
 @subscription_forms_bp.route("/api/subscribe-token", methods=["GET"])
