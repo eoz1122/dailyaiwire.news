@@ -20,10 +20,12 @@ _PRODUCT = re.compile(
 _COMMENTARY = re.compile(
     r"\b(?:review|roundup|top \d+|pricing trends|price comparison|vs|raises|funding round)\b", re.I
 )
-_CURRENCY = r"(?:[$\u20ac\u00a3]|USD|EUR|GBP|dollars?|euros?|pounds?)"
-_AMOUNT = r"(?:[0-9]{1,3}(?:[,.][0-9]{3}){1,2}|[0-9]{1,6})(?:[.,][0-9]{1,6})?"
+_CURRENCY = r"(?:[$\u20ac\u00a3\u00a5\uffe5\u5186]|USD|EUR|GBP|CHF|JPY|dollars?|euros?|pounds?)"
+_GROUP_SEPARATOR = r"[,.'\u2019]"
+_GROUPED = r"[0-9]{1,3}(?:" + _GROUP_SEPARATOR + r"[0-9]{3}){1,2}"
+_AMOUNT = r"(?:" + _GROUPED + r"|[0-9]{1,6})(?:[.,][0-9]{1,6})?"
 _PRICE = re.compile(
-    rf"(?:{_CURRENCY}\s*({_AMOUNT})|(?<![\d.,])({_AMOUNT})\s*{_CURRENCY})\s*"
+    rf"(?:{_CURRENCY}\s*({_AMOUNT})|(?<!\d)(?<!{_GROUP_SEPARATOR})({_AMOUNT})\s*{_CURRENCY})\s*"
     r"(?:/\s*|(?:a|per)\s+)(?:mo|month|yr|year|seat|user|request|call|lookup|"
     r"(?:1[mk]|1,000)(?:\s+queries)?)\b", re.I
 )
@@ -39,7 +41,9 @@ _NOT_OFFER = re.compile(
     r"\b(?:(?:no|without)(?: need to| an?)?|spent|spending|paid|paying|saved|cost me|cost us)\s+$", re.I
 )
 _SENSITIVE_TITLE = re.compile(
-    r"@|://|\bwww\.|\.[a-z]{2,63}[/?]|%[0-9a-f]{2}|(?:\d[\s().+-]*){6}\d|"
+    r"@|://|\bwww\.|\.[a-z]{2,63}[/?]|%[0-9a-f]{2}|(?:\d[\s().+/-]*){6}\d|"
+    # Bare domain suffixes, including internationalized names, but not versions like v2.1.
+    r"\w[.\u3002](?:xn--[a-z0-9-]{1,59}|[^\W\d_]{2,63})\b|"
     r"(?:\b|_)(?:api|access|client)?(?:token|key|password|secret|authorization)\s*[:=]|"
     r"\b(?:bearer\s+|sk[-_]|ghp_)", re.I
 )
