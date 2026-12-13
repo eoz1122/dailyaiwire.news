@@ -19,6 +19,7 @@ from fetcher.spam import is_spam_source
 from fetcher.db_init import log_processing_attempt
 from services.ai_gateway import AIGateway
 from services.ai_schemas import ArticleAnalysis, ArticleTriageDecision
+from services.commercial_screen import screen_rejection
 
 logger = logging.getLogger('fetcher.ai')
 
@@ -176,6 +177,12 @@ def _triage_batch(records: List[Dict]) -> List[Dict]:
         blocked_records = [record for record in records if record["batch_id"] not in keep_ids]
         for record in blocked_records:
             log_processing_attempt(record["item"]["link"], status="TRIAGE_BLOCKED")
+            # Screening failures must never trigger the editorial fail-open path.
+            try:
+                item = record["item"]
+                screen_rejection(item["link"], item.get("title", ""), record.get("source_excerpt", ""))
+            except Exception as exc:
+                logger.warning("Commercial screening failed (%s)", type(exc).__name__)
         blocked_decisions = [decision for decision in validated if decision.decision == "BLOCK"]
 
         logger.info(
@@ -288,6 +295,7 @@ def process_batch(batch: List[Dict]):
             {
                 "batch_id": idx,
                 "item": item,
+                "source_excerpt": triage_context,
                 "analysis_context": f"{analysis_context}{research_block}",
                 "analysis_input": (
                     f"ARTICLE ID: {idx}\n"

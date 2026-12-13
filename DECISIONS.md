@@ -1,6 +1,22 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-13T20:10:14+01:00 - Screen validated editorial rejections for manual review
+
+Only after a valid article triage batch, screen blocked titles and the same
+bounded source excerpts already used for triage. Require a product cue plus
+a paid offer or a sales invitation. This is a conservative heuristic, not
+proof of a business contact or willingness to advertise. Do not fetch pages,
+call a provider, populate leads, or start outreach. An error must not change
+the editorial outcome. No historical replay.
+
+The first match creates a separate SQLite table. Review with a read-only
+connection: `SELECT source_host, title, signal, first_seen FROM commercial_candidates ORDER BY first_seen DESC`.
+The host identifies the source, not necessarily the vendor. Duplicate host
+and title pairs retain the first signal. Avoid copying full URLs or excerpts.
+Rollback: revert the fetcher hook and helper together. Existing review rows
+can remain unused; no changes to the leads schema are necessary.
+
 ## 2026-12-13T18:29:26+01:00 - Preserve known lead classifications during backfill
 
 Infer each missing field independently. Keep the existing missing markers
