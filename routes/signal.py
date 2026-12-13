@@ -68,7 +68,7 @@ def signal_detail(newsletter_id):
             placeholders = ', '.join(['?'] * len(article_ids))
             rows = conn.execute(
                 f'SELECT id, slug, title, gist, category, importance_score, source, published_at '
-                f'FROM articles WHERE id IN ({placeholders})',
+                f'FROM articles WHERE is_published = 1 AND id IN ({placeholders})',
                 article_ids
             ).fetchall()
             articles = [dict(r) for r in rows]

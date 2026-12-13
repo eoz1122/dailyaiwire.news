@@ -11,6 +11,8 @@ from lab_posts import get_lab_posts
 
 EDITORIAL_FALLBACK_IMAGE = "/static/fallbacks/editorial_0.jpg"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+COMPLETE_BLOG_POST = "TRIM(slug) != '' AND TRIM(title) != '' AND published_at IS NOT NULL"
+PUBLIC_BLOG_POST = f"is_published = 1 AND {COMPLETE_BLOG_POST}"
 
 
 def _table_columns(conn, table_name: str) -> set[str]:
@@ -83,19 +85,12 @@ def get_db_blog_posts(*, published_only: bool = True) -> list[dict]:
         if not select_columns:
             return []
 
-        where_clauses = [
-            "slug IS NOT NULL",
-            "TRIM(slug) != ''",
-            "title IS NOT NULL",
-            "TRIM(title) != ''",
-            "published_at IS NOT NULL",
-        ]
-        if published_only and "is_published" in columns:
-            where_clauses.append("COALESCE(is_published, 0) = 1")
-
+        if published_only and "is_published" not in columns:
+            return []
+        visibility = PUBLIC_BLOG_POST if published_only else COMPLETE_BLOG_POST
         query = (
             f"SELECT {', '.join(select_columns)} FROM blog_posts "
-            f"WHERE {' AND '.join(where_clauses)} "
+            f"WHERE {visibility} "
             "ORDER BY published_at DESC, id DESC"
         )
         rows = conn.execute(query).fetchall()
