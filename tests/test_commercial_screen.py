@@ -17,6 +17,24 @@ from services.ai_schemas import ArticleTriageDecision
     ("DeployKit", "Hosted cloud infrastructure. Pay per request.", "PAID_OFFER"),
     ("HelpKit", "Customer support automation. Book a demo.", "SALES_INVITE"),
     ("Agent API", "Contact sales. Plans from $5 a month.", "PAID_OFFER"),
+    ("Acme API", "Contact our sales team", "SALES_INVITE"),
+    ("Acme SaaS", "Schedule a demo with our team", "SALES_INVITE"),
+    ("Acme API", "Talk to sales", "SALES_INVITE"),
+    ("Acme API", "Choose our annual plan", "PAID_OFFER"),
+    ("Acme API", "Paid plans include more seats", "PAID_OFFER"),
+    ("Acme API", "From $1,299.50/year", "PAID_OFFER"),
+    ("Acme API", "From EUR 1.299,50 per year", "PAID_OFFER"),
+    ("Acme API", "Only 19,90 \u20ac per month", "PAID_OFFER"),
+    ("Acme API", "Plans from 9 euros a month", "PAID_OFFER"),
+    ("Acme API", "Starting at 10 GBP per seat", "PAID_OFFER"),
+    ("Acme API", "Only \u20ac0,03 per call", "PAID_OFFER"),
+    ("Acme API", "Free at 0,00 EUR per year", None),
+    ("Acme API", "No annual plan", None),
+    ("Acme API", "No need to contact our sales team", None),
+    ("Acme API", "Without a paid plan", None),
+    ("Acme API", "I paid $1,299/month for unused credits.", None),
+    ("Acme API", "Funding of $1,000,000 announced", None),
+    ("Puzzle game", "Schedule a demo with our team", None),
     ("CloudKit: search API", "Free tier $0.00/month. Pro $7/month.", "PAID_OFFER"),
     ("SandKit", "Cloud infrastructure for developers on one monthly plan.", "PAID_OFFER"),
     ("IndexKit", "Index pages on autopilot. From $5 a month.", "PAID_OFFER"),
@@ -101,6 +119,49 @@ def test_only_validated_blocks_screened_and_errors_do_not_change_keep(triage, mo
     assert "private database error" not in caplog.text
 
 
+def test_equivalent_source_hosts_share_one_candidate(monkeypatch, tmp_path):
+    from services.commercial_screen import screen_rejection
+
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "hosts.db"))
+    for host in ("QueryKit.example", "querykit.example.", "B\u00dcCHER.example.",
+                 "xn--bcher-kva.example", "b\u00fccher.example"):
+        screen_rejection(f"https://{host}/offer", "Acme API v2.1: $1,299/year", "For teams")
+    with sqlite3.connect(db.DB_PATH) as conn:
+        assert conn.execute("SELECT source_host FROM commercial_candidates ORDER BY source_host").fetchall() == [
+            ("querykit.example",), ("xn--bcher-kva.example",),
+        ]
+
+
+@pytest.mark.parametrize("title", [
+    "Acme API - call +49 170 1234567 token=sk_live_abc",
+    "Acme API - phone (415) 555-0123",
+    "Acme API 01701234567",
+    "Acme API token=synthetic",
+    "Acme API key: synthetic",
+    "Acme API Authorization: Bearer synthetic",
+    "Acme API password=synthetic",
+    "Acme API api_token=synthetic",
+    "Acme API apiKey=synthetic",
+    "Acme API accessToken=synthetic",
+    "Acme API tools.example/pricing?key=synthetic",
+    "Acme API client_secret: synthetic",
+    "Acme API person&#64;example.org",
+    "Acme API person%2540example.org",
+    "Acme API sk_live_synthetic",
+    "Acme API www.example.org/private",
+    "Acme API person%40example.org",
+    "Acme API person\uff20example.org",
+    "Acme API " + "x" * 285 + " synthetic@example.org",
+])
+def test_sensitive_title_rejected_before_storage(title, monkeypatch):
+    from services.commercial_screen import screen_rejection
+
+    connect = Mock()
+    monkeypatch.setattr(db, "get_db_connection", connect)
+    screen_rejection("https://tools.example", title, "Plans from $15/mo")
+    connect.assert_not_called()
+
+
 def test_skip_sensitive_or_unusable_candidates(monkeypatch):
     from services.commercial_screen import screen_rejection
 
@@ -109,6 +170,8 @@ def test_skip_sensitive_or_unusable_candidates(monkeypatch):
     for link, title in [
         ("file:///tmp/test", "API"),
         ("https://user:pass@tools.example", "API"),
+        ("https://tools..example", "API"),
+        ("https://tools.example..", "API"),
         ("https://tools.example", "API by person@example.org"),
         ("https://tools.example", "API https://example.org/?token=private"),
         ("https://tools.example", "API market news"),
