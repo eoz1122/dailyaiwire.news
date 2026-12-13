@@ -1,6 +1,14 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-13T18:29:26+01:00 - Preserve known lead classifications during backfill
+
+Infer each missing field independently. Keep the existing missing markers
+(`NULL`, empty string, `UNKNOWN`) and manual-kill precedence over contact
+evidence. Skip rows that have no classification to fill or blank to normalize.
+This changes future backfills only; it cannot reconstruct classifications
+that were overwritten earlier. No change to callers or schema is required.
+
 ## 2026-12-13T17:43:17+01:00 - Recover two production helper modules without enabling callers
 
 Baseline: main `31ad507`. Restore both modules byte-for-byte from `b0c130f`.

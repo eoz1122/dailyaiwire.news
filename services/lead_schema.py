@@ -37,78 +37,30 @@ def ensure_lead_classification_schema(conn: sqlite3.Connection) -> None:
         if column not in existing:
             conn.execute(f"ALTER TABLE leads ADD COLUMN {column} {column_type}")
 
-    if "detected_email" in existing:
-        conn.execute(
-            """
-            UPDATE leads
-            SET lead_origin = CASE
-                    WHEN opportunity_reason LIKE 'Manually Killed Signal%'
-                        THEN 'MANUAL_KILL'
-                    WHEN TRIM(COALESCE(detected_email, '')) != ''
-                        THEN 'LEAD_EXTRACTOR'
-                    ELSE 'UNKNOWN'
-                END,
-                commercial_signal = CASE
-                    WHEN opportunity_reason LIKE 'Manually Killed Signal%'
-                        THEN 'MANUAL_REVIEW'
-                    WHEN TRIM(COALESCE(detected_email, '')) != ''
-                        THEN 'SPONSORSHIP_SIGNAL'
-                    ELSE 'UNKNOWN'
-                END
-            WHERE (
-                    COALESCE(lead_origin, '') IN ('', 'UNKNOWN')
-                    OR COALESCE(commercial_signal, '') IN ('', 'UNKNOWN')
-                )
-              AND (
-                    COALESCE(lead_origin, 'UNKNOWN') != CASE
-                        WHEN opportunity_reason LIKE 'Manually Killed Signal%'
-                            THEN 'MANUAL_KILL'
-                        WHEN TRIM(COALESCE(detected_email, '')) != ''
-                            THEN 'LEAD_EXTRACTOR'
-                        ELSE 'UNKNOWN'
-                    END
-                    OR COALESCE(commercial_signal, 'UNKNOWN') != CASE
-                        WHEN opportunity_reason LIKE 'Manually Killed Signal%'
-                            THEN 'MANUAL_REVIEW'
-                        WHEN TRIM(COALESCE(detected_email, '')) != ''
-                            THEN 'SPONSORSHIP_SIGNAL'
-                        ELSE 'UNKNOWN'
-                    END
-                )
-            """
-        )
-    else:
-        conn.execute(
-            """
-            UPDATE leads
-            SET lead_origin = CASE
-                    WHEN opportunity_reason LIKE 'Manually Killed Signal%'
-                        THEN 'MANUAL_KILL'
-                    ELSE 'UNKNOWN'
-                END,
-                commercial_signal = CASE
-                    WHEN opportunity_reason LIKE 'Manually Killed Signal%'
-                        THEN 'MANUAL_REVIEW'
-                    ELSE 'UNKNOWN'
-                END
-            WHERE (
-                    COALESCE(lead_origin, '') IN ('', 'UNKNOWN')
-                    OR COALESCE(commercial_signal, '') IN ('', 'UNKNOWN')
-                )
-              AND (
-                    COALESCE(lead_origin, 'UNKNOWN') != CASE
-                        WHEN opportunity_reason LIKE 'Manually Killed Signal%'
-                            THEN 'MANUAL_KILL'
-                        ELSE 'UNKNOWN'
-                    END
-                    OR COALESCE(commercial_signal, 'UNKNOWN') != CASE
-                        WHEN opportunity_reason LIKE 'Manually Killed Signal%'
-                            THEN 'MANUAL_REVIEW'
-                        ELSE 'UNKNOWN'
-                    END
-                )
-            """
-        )
+    has_contact = "TRIM(COALESCE(detected_email, '')) != ''" if "detected_email" in existing else "0"
+    manual_kill = "opportunity_reason LIKE 'Manually Killed Signal%'"
+    origin_missing = "COALESCE(lead_origin, '') IN ('', 'UNKNOWN')"
+    signal_missing = "COALESCE(commercial_signal, '') IN ('', 'UNKNOWN')"
+
+    conn.execute(
+        f"""
+        UPDATE leads
+        SET lead_origin = CASE
+                WHEN NOT ({origin_missing}) THEN lead_origin
+                WHEN {manual_kill} THEN 'MANUAL_KILL'
+                WHEN {has_contact} THEN 'LEAD_EXTRACTOR'
+                ELSE 'UNKNOWN'
+            END,
+            commercial_signal = CASE
+                WHEN NOT ({signal_missing}) THEN commercial_signal
+                WHEN {manual_kill} THEN 'MANUAL_REVIEW'
+                WHEN {has_contact} THEN 'SPONSORSHIP_SIGNAL'
+                ELSE 'UNKNOWN'
+            END
+        WHERE ({origin_missing} OR {signal_missing})
+          AND ({manual_kill} OR {has_contact} OR lead_origin = '' OR commercial_signal = '')
+        """
+    )
 
 
 def normalize_lead_classification(origin: str, commercial_signal: str) -> tuple[str, str]:
