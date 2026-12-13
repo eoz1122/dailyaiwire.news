@@ -1,6 +1,28 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-13T17:43:17+01:00 - Recover two production helper modules without enabling callers
+
+Baseline: main `31ad507`. Restore both modules byte-for-byte from `b0c130f`.
+Read-only hashes of the production files on December 13 matched that source:
+
+| Module | Live SHA-256 | Direct production callers checked |
+|---|---|---|
+| `services/lead_schema.py` | `52ecc68071b2b6bd3caf6927c0f5028a217ee679877b922d90037779fee1228a` | `migrate_vps.py`, `routes/admin_ops.py`, `services/lead_extractor.py` |
+| `services/fetcher_metrics.py` | `7469b35f84b6c90c580442ba2297046859ddf04714648804ab506c321aa117f3` | `fetcher/__init__.py`, `fetcher/db_init.py`, `routes/admin_ops.py` |
+
+These production imports are absent on the baseline. Do not copy entire callers
+or run a live migration to validate this step. Tests use synthetic SQLite data
+for legacy classifications, repeat backfill, durable cycle writes, time-window
+aggregation, and read-only reports. Reverting this isolated change on its
+baseline removes the helpers without changing a caller or database.
+
+Separate follow-up before reconciling callers: an offline legacy row with
+`COMPASS_REVIEW`, `UNKNOWN`, and a synthetic contact was reclassified to
+`LEAD_EXTRACTOR`, `SPONSORSHIP_SIGNAL`. The current backfill recomputes both
+fields when either is unknown. This confirms a code behavior, not affected
+production rows. Test preserving known fields in a separate corrective change.
+
 ## 2026-12-12T22:34:00+01:00 - Count pre-submit signup stages without visitor records
 
 Record a browser-valid submit attempt and any failure preparing the native POST
