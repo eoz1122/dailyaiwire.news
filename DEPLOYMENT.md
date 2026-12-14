@@ -431,25 +431,69 @@ sudo systemctl status nginx
 
 ### Database Backup Script
 
-Create `/home/dailyai/backup_db.sh`:
+Use `scripts/database_backups.py` as `dailyai` on Linux. It uses SQLite's
+online backup API so committed changes in the write-ahead log (WAL) are
+included without stopping the site. Never copy a live `news.db` on its own.
+
+Check that `/usr/bin/python3` is Python 3.11 or newer (required for
+`hashlib.file_digest`). If not, use the installed Python 3.11+ absolute path
+in the examples, the crontab and Runbook C. No app imports or keys are needed.
+
+For a new installation, prepare a dedicated private directory before enabling
+cron. Check free space for the snapshot, compression and temporary restore.
+Run the following as the application account, not root:
 
 ```bash
-#!/bin/bash
-BACKUP_DIR="/home/dailyai/backups"
-DATE=$(date +%Y%m%d_%H%M%S)
-mkdir -p $BACKUP_DIR
-cp /home/dailyai/dailyaiwire.news/news.db $BACKUP_DIR/news_$DATE.db
-# Keep only last 7 days
-find $BACKUP_DIR -name "news_*.db" -mtime +7 -delete
+(
+  set -eu
+  umask 077
+  cd /home/dailyai/dailyaiwire.news
+  dest=/home/dailyai/backups/database-daily
+  mkdir -p "$dest"
+  touch "$dest/backup.log"
+  chmod 700 "$dest"
+  chmod 600 "$dest/backup.log"
+  /usr/bin/python3 scripts/database_backups.py backup news.db "$dest" --keep 7
+)
 ```
 
-Make executable and add to cron:
+Each run compresses a snapshot, restores it in a private temporary directory,
+checks hashes, schema, table counts and SQLite `integrity_check`, then verifies
+the published archive. Retention applies only to this tool's matching daily
+archive/manifest pairs. Keep seven **snapshots**, not seven days. For incident
+snapshots use a fresh destination as described in Runbook C.
+
+Check the existing `dailyai` crontab first. Use one job only (02:15 UTC on
+the production host), not a second copy alongside an older job:
+
+```cron
+15 2 * * * cd /home/dailyai/dailyaiwire.news && /usr/bin/python3 scripts/database_backups.py backup news.db /home/dailyai/backups/database-daily --keep 7 >> /home/dailyai/backups/database-daily/backup.log 2>&1
+```
+
+Check the private job log for successful completion and the corresponding
+archive and manifest. A cron entry or timestamp alone does not prove a
+recoverable backup. Investigate nonzero exits, including lock contention,
+timeouts, corruption and disk exhaustion. Do not schedule `archive-legacy`:
+that separate maintenance command can remove the original cold snapshot.
+
+### Restore Drill and Recovery
+
+Select a trusted `.db.gz` archive and keep its matching `.db.gz.json`
+manifest beside it. Set `ARCHIVE` to the absolute archive path. The drill
+needs a writable private directory for its temporary restore:
 
 ```bash
-chmod +x /home/dailyai/backup_db.sh
-crontab -e
-# Add: 0 2 * * * /home/dailyai/backup_db.sh
+(
+  set -eu
+  cd /home/dailyai/dailyaiwire.news
+  /usr/bin/python3 scripts/database_backups.py verify "${ARCHIVE:?select a recovery point}"
+)
 ```
+
+Verification does not install a database. Stop on any error or missing
+manifest. For an approved cutover follow [Runbook C: Database Recovery](INCIDENT_RESPONSE.md#runbook-c-database-recovery).
+Never restore a database for a code-only rollback. These local gzip archives
+are not encrypted or offsite; they cannot protect against loss of the VPS disk.
 
 ---
 
@@ -468,12 +512,10 @@ sudo journalctl -u dailyaiwire-web.service -n 100 --no-pager
 
 **Database locked:**
 
-```bash
-# Stop app, backup DB, restart
-sudo systemctl stop dailyaiwire-web.service
-cp news.db news.db.backup
-sudo systemctl start dailyaiwire-web.service
-```
+Identify the writer or long transaction first. Restarting only the web service
+does not stop other writers. Do not copy the live main file or delete sidecars.
+If a snapshot is needed, use a new private destination as shown in
+[Runbook C](INCIDENT_RESPONSE.md#runbook-c-database-recovery), not the daily retention directory.
 
 ---
 
