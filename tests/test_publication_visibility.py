@@ -27,8 +27,9 @@ def records(tmp_path, monkeypatch, client):
             CREATE TABLE newsletters (id INTEGER PRIMARY KEY, subject TEXT,
                 intro_text TEXT, article_ids TEXT, article_metadata TEXT,
                 status TEXT, scheduled_date TEXT);
+            CREATE TABLE newsletter_deliveries (newsletter_id INTEGER);
             INSERT INTO newsletters VALUES
-                (1, 'Synthetic sent edition', 'Weekly note', '[1,2]',
+                (1, 'Synthetic sent edition', 'Weekly note on Pulled story', '[1,2]',
                  '{"2":"Pulled story blurb"}', 'SENT', '2026-01-02'),
                 (2, 'Unsent edition', '', '[1]', '{}', 'DRAFT', NULL);
         """)
@@ -105,3 +106,53 @@ def test_sent_issue_survives_with_no_public_stories(client, records):
     assert b"/article/open-story" not in response.data
     assert b"/article/pulled-story" not in response.data
     assert client.get("/signal/2").status_code == 404
+
+
+@pytest.mark.parametrize(("path", "plural", "singular"), [
+    ("/", "curated stories", "curated story"),
+    ("/signal", "stories", "story"),
+    ("/signal/1", "stories curated", "story curated"),
+])
+def test_public_issue_tracks_withdrawals_and_republication(client, records, path, plural, singular):
+    def check(count):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert b"Synthetic sent edition" in response.data
+        # Check the whole document, including the detail page's description.
+        assert (b"Weekly note on Pulled story" in response.data) == (count == 2)
+        assert f"{count} {singular if count == 1 else plural}".encode() in response.data
+
+    check(2)
+    with records:
+        records.execute("UPDATE articles SET is_published = 0 WHERE id = 2")
+    check(1)
+    with records:
+        records.execute("UPDATE articles SET is_published = 0")
+    check(0)
+    with records:
+        records.execute("UPDATE articles SET is_published = 1")
+    check(2)
+
+
+@pytest.mark.parametrize(("ids", "count", "show_intro"), [
+    ('[1, 999]', 1, False),
+    ('[1, false, "bad"]', 1, False),
+    ('[1, "1"]', 1, True),
+    ('[]', 0, True),
+    ('not-json', 0, False),
+    ('{"1": true}', 0, False),
+])
+def test_archive_checks_each_issue_independently(client, records, ids, count, show_intro):
+    with records:
+        records.execute("UPDATE newsletters SET article_ids = ? WHERE id = 1", (ids,))
+        records.execute(
+            "UPDATE newsletters SET status = 'SENT', intro_text = 'Other note' WHERE id = 2"
+        )
+    response = client.get("/signal")
+    assert response.status_code == 200
+    assert b"Other note" in response.data
+    assert (b"Weekly note on Pulled story" in response.data) == show_intro
+    detail = client.get("/signal/1")
+    assert detail.status_code == 200
+    assert (b"Weekly note on Pulled story" in detail.data) == show_intro
+    assert f"{count} {'story' if count == 1 else 'stories'} curated".encode() in detail.data

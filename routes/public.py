@@ -21,6 +21,7 @@ from services.confirmation_receipts import ensure_generation_scope
 from services.editorials import get_db_blog_posts
 from services.indexing_promotions import fetch_promoted_articles, is_article_promoted
 from services.mail_admission import require_mail_admission
+from services.newsletter_visibility import public_editions
 from services.resend_webhooks import ensure_resend_webhook_schema
 from services.traffic_quality import is_likely_bot
 from services.subscribers import (
@@ -420,19 +421,13 @@ def _fetch_latest_sent_newsletter(conn):
     if not row:
         return None
 
-    newsletter = dict(row)
+    newsletter = public_editions(conn, [row])[0]
     intro = (newsletter.get('intro_text') or '').strip()
     newsletter['intro_preview'] = (
         f"{intro[:237].rstrip()}..."
         if len(intro) > 240
         else intro
     )
-    try:
-        newsletter['article_count'] = len(
-            json.loads(newsletter.get('article_ids') or '[]')
-        )
-    except (TypeError, ValueError, json.JSONDecodeError):
-        newsletter['article_count'] = 0
     return newsletter
 
 
