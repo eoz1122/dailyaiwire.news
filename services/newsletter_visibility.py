@@ -11,7 +11,7 @@ def _story_ids(raw):
     """Return unique IDs and whether the complete reference list was readable."""
     try:
         values = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return [], False
     if not isinstance(values, list):
         return [], False

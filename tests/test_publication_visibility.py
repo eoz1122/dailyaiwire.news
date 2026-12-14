@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import closing
+from unittest.mock import patch
 
 import pytest
 
@@ -132,6 +133,23 @@ def test_public_issue_tracks_withdrawals_and_republication(client, records, path
     with records:
         records.execute("UPDATE articles SET is_published = 1")
     check(2)
+
+
+@pytest.mark.parametrize(("path", "zero_count"), [
+    ("/", b"0 curated stories"),
+    ("/signal", b"0 stories"),
+    ("/signal/1", b"0 stories curated"),
+])
+def test_deep_article_ids_hide_intro_without_losing_issue(client, records, path, zero_count):
+    # Decoder depth limits vary. Isolate the failure to the story ID parser.
+    with patch("services.newsletter_visibility.json") as decoder:
+        decoder.loads.side_effect = RecursionError
+        response = client.get(path)
+        decoder.loads.assert_called_once_with("[1,2]")
+    assert response.status_code == 200
+    assert b"Synthetic sent edition" in response.data
+    assert zero_count in response.data
+    assert b"Weekly note on Pulled story" not in response.data
 
 
 @pytest.mark.parametrize(("ids", "count", "show_intro"), [
