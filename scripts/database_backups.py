@@ -5,7 +5,7 @@ Legacy compression is explicit and limited to cold deploy snapshots over 60 days
 """
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 import fcntl
 import gzip
@@ -119,27 +119,67 @@ def compress_verified(database, archive):
     return report
 
 
-def verify_archive(archive):
+@contextmanager
+def _verified_restore(archive, parent):
     archive = checked_path(archive)
     manifest = checked_path(str(archive) + ".json")
     report = json.loads(manifest.read_text())
-    if report.get("version") != 1 or file_hash(archive) != report["archive_sha256"]:
+    if not isinstance(report, dict) or report.get("version") != 1:
+        raise ValueError("invalid backup manifest")
+    remaining = report.get("database_bytes")
+    if type(remaining) is not int or remaining < 0:
+        raise ValueError("invalid restored size")
+    if file_hash(archive) != report.get("archive_sha256"):
         raise ValueError("archive checksum mismatch")
-    with tempfile.TemporaryDirectory(prefix=".restore-", dir=archive.parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix=".restore-", dir=parent) as temporary:
         restored = Path(temporary) / "news.db"
         with private_file(restored) as output, gzip.open(archive, "rb") as source:
-            # A damaged manifest cannot permit an unbounded decompression.
-            remaining = report["database_bytes"]
+            # Read at most one byte beyond the trusted manifest's declared size.
             while chunk := source.read(min(1024 * 1024, remaining + 1)):
                 remaining -= len(chunk)
                 if remaining < 0:
                     raise ValueError("restored size mismatch")
                 output.write(chunk)
-        if remaining or file_hash(restored) != report["database_sha256"]:
+            output.flush()
+            os.fsync(output.fileno())
+        if remaining or file_hash(restored) != report.get("database_sha256"):
             raise ValueError("database checksum mismatch")
-        if inspect_database(restored) != {key: report[key] for key in ("tables", "schema_sha256")}:
+        if inspect_database(restored) != {key: report.get(key) for key in ("tables", "schema_sha256")}:
             raise ValueError("restored schema or row counts do not match")
-    return report
+        yield restored, report
+
+
+def verify_archive(archive):
+    with _verified_restore(archive, checked_path(archive).parent) as (_, report):
+        return report
+
+
+def _same_link(source, destination):
+    try:
+        return os.path.samestat(source.lstat(), destination.lstat())
+    except FileNotFoundError:
+        return False
+
+
+def restore_archive(archive, destination):
+    """Stage verified bytes in a fresh directory, never in an existing database tree."""
+    destination = checked_path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    with _verified_restore(archive, destination.parent) as (restored, report):
+        destination.mkdir(mode=0o700, exist_ok=False)
+        staged = destination / "news.db"
+        try:
+            os.link(restored, staged)
+            sync_directory(destination)
+            sync_directory(destination.parent)
+        except OSError:
+            if _same_link(restored, staged):
+                staged.unlink()
+            with suppress(OSError):
+                destination.rmdir()  # Only remove the new directory if still empty.
+            raise
+    return {**report, "restored": str(staged)}
 
 
 def backup_database(database, destination, keep=7):
@@ -188,6 +228,45 @@ def backup_database(database, destination, keep=7):
         return {**report, "archive": str(archive), "pruned": len(owned[keep:])}
 
 
+def _check_snapshot(database, before, wal_identity):
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(database) + suffix)
+        if not sidecar.exists() and not sidecar.is_symlink():
+            continue
+        info = sidecar.lstat()
+        if (suffix != "-wal" or not stat.S_ISREG(info.st_mode) or info.st_size
+                or (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns) != wal_identity):
+            raise ValueError("snapshot sidecar changed; original retained")
+    after = database.lstat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise ValueError("snapshot changed; original retained")
+
+
+@contextmanager
+def _publish_legacy(database, staged, archive):
+    """Keep the original until the verified pair is durable, without overwriting other jobs."""
+    published = []
+    try:
+        for suffix in ("", ".json"):
+            src = Path(str(staged) + suffix)
+            dst = Path(str(archive) + suffix)
+            os.link(src, dst)
+            published.append((src, dst))
+        sync_directory(archive.parent)
+        if not all(_same_link(src, dst) for src, dst in published):
+            raise ValueError("published archive changed; original retained")
+        yield
+    except (OSError, ValueError):
+        # Never discard the only copy or a competing job's replacement file.
+        if database.exists():
+            for src, dst in reversed(published):
+                if _same_link(src, dst):
+                    dst.unlink()
+            sync_directory(archive.parent)
+        raise
+
+
 def archive_legacy(database, allowed_root):
     root = checked_path(allowed_root)
     database = checked_path(database)
@@ -203,7 +282,11 @@ def archive_legacy(database, allowed_root):
         if sidecar.exists() or sidecar.is_symlink():
             raise ValueError("snapshot has a SQLite sidecar")
     archive = Path(str(database) + ".gz")
-    with locked(root), closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=1)) as guard:
+    with (
+        locked(root),
+        tempfile.TemporaryDirectory(prefix=".archive-", dir=database.parent) as staging,
+        closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=1)) as guard,
+    ):
         # Coordinate with SQLite, not just this script's flock. A WAL writer can
         # otherwise commit without changing the main-file hash or timestamps.
         guard.execute("PRAGMA locking_mode=EXCLUSIVE")
@@ -215,23 +298,15 @@ def archive_legacy(database, allowed_root):
             if owned_wal.is_symlink() or info.st_size:
                 raise ValueError("snapshot has an unexpected WAL sidecar")
             wal_identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
-        report = compress_verified(database, archive)
-        verify_archive(archive)
-        for suffix in ("-wal", "-shm", "-journal"):
-            sidecar = Path(str(database) + suffix)
-            if not sidecar.exists() and not sidecar.is_symlink():
-                continue
-            info = sidecar.lstat()
-            if (suffix != "-wal" or not stat.S_ISREG(info.st_mode) or info.st_size
-                    or (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns) != wal_identity):
-                raise ValueError("snapshot sidecar changed; original retained")
-        after = database.stat()
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise ValueError("snapshot changed; original retained")
+        staged = Path(staging) / archive.name
+        report = compress_verified(database, staged)
+        verify_archive(staged)
         if file_hash(database) != report["database_sha256"]:
             raise ValueError("snapshot checksum changed; original retained")
-        database.unlink()
+        _check_snapshot(database, before, wal_identity)
+        with _publish_legacy(database, staged, archive):
+            _check_snapshot(database, before, wal_identity)
+            database.unlink()
         # Closing after unlink cannot let SQLite remove its own empty WAL by
         # name. Remove only that exact recorded inode, never an unknown sidecar.
         guard.close()
@@ -254,6 +329,9 @@ def main():
     backup.add_argument("--keep", type=int, default=7)
     verify = commands.add_parser("verify")
     verify.add_argument("archive", type=Path)
+    restore = commands.add_parser("restore", help="Stage a verified database; never install it")
+    restore.add_argument("archive", type=Path)
+    restore.add_argument("destination", type=Path, help="New directory under an existing private parent")
     legacy = commands.add_parser("archive-legacy")
     legacy.add_argument("database", type=Path)
     legacy.add_argument("allowed_root", type=Path)
@@ -262,6 +340,8 @@ def main():
         result = backup_database(args.database, args.destination, args.keep)
     elif args.command == "verify":
         result = verify_archive(args.archive)
+    elif args.command == "restore":
+        result = restore_archive(args.archive, args.destination)
     else:
         result = archive_legacy(args.database, args.allowed_root)
     print(json.dumps(result, sort_keys=True))

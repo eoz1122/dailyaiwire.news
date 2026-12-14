@@ -1,9 +1,13 @@
 """Backups must restore cleanly without touching live media or rollback trees."""
 
 import gzip
+import json
 import os
 import sqlite3
+import subprocess
+import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -62,6 +66,101 @@ def test_tampered_archive_fails_restore_verification(tmp_path):
     archive.write_bytes(gzip.compress(b"bad database"))
     with pytest.raises(ValueError, match="checksum"):
         verify_archive(archive)
+
+
+def test_restore_cli_stages_committed_rows_only(tmp_path):
+    import scripts.database_backups as backups
+
+    source = tmp_path / "live.db"
+    make_database(source)
+    stage = tmp_path / "recovery"
+    with closing(sqlite3.connect(source)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("INSERT INTO articles VALUES (2, 'committed')")
+        writer.commit()
+        writer.execute("INSERT INTO articles VALUES (3, 'pending')")
+        backup = backups.backup_database(source, tmp_path / "daily")
+        result = subprocess.run(
+            [sys.executable, "-I", backups.__file__, "restore", backup["archive"], stage],
+            check=True, capture_output=True, text=True, timeout=15,
+        )
+        assert writer.execute("SELECT COUNT(*) FROM articles").fetchone() == (3,)
+    restored = stage / "news.db"
+    assert Path(json.loads(result.stdout)["restored"]) == restored
+    assert list(stage.iterdir()) == [restored]
+    assert stage.stat().st_mode & 0o777 == 0o700
+    assert restored.stat().st_mode & 0o777 == 0o600
+    assert backups.file_hash(restored) == backup["database_sha256"]
+    with closing(sqlite3.connect(restored.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("SELECT id FROM articles ORDER BY id").fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.parametrize("damage", ["archive", "missing", "size", "hash", "schema", "counts"])
+def test_restore_rejects_bad_pair_without_publishing(tmp_path, damage):
+    from scripts.database_backups import backup_database, restore_archive
+
+    source = tmp_path / "news.db"
+    make_database(source)
+    archive = Path(backup_database(source, tmp_path / "daily")["archive"])
+    manifest = Path(str(archive) + ".json")
+    if damage == "archive":
+        archive.write_bytes(b"damaged")
+    elif damage == "missing":
+        manifest.unlink()
+    else:
+        report = json.loads(manifest.read_text())
+        key, value = {
+            "size": ("database_bytes", -2),
+            "hash": ("database_sha256", "incorrect"),
+            "schema": ("schema_sha256", "incorrect"),
+            "counts": ("tables", {"articles": 9}),
+        }[damage]
+        report[key] = value
+        manifest.write_text(json.dumps(report))
+    stage = tmp_path / "stage"
+    with pytest.raises((ValueError, FileNotFoundError)):
+        restore_archive(archive, stage)
+    assert not stage.exists()
+    assert not list(tmp_path.glob(".restore-*"))
+
+
+def test_restore_refuses_existing_or_symlink_destinations(tmp_path):
+    from scripts.database_backups import backup_database, restore_archive
+
+    source = tmp_path / "news.db"
+    make_database(source)
+    archive = backup_database(source, tmp_path / "daily")["archive"]
+    original = source.read_bytes()
+    sidecar = tmp_path / "news.db-wal"
+    sidecar.write_bytes(b"keep")
+    link = tmp_path / "redirect"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    for path in (tmp_path, source, link, link / "stage"):
+        with pytest.raises((FileExistsError, ValueError)):
+            restore_archive(archive, path)
+    assert source.read_bytes() == original
+    assert sidecar.read_bytes() == b"keep"
+    assert not (tmp_path / "stage").exists()
+
+
+def test_restore_publish_failure_allows_retry(tmp_path, monkeypatch):
+    import scripts.database_backups as backups
+
+    source = tmp_path / "live.db"
+    make_database(source)
+    archive = backups.backup_database(source, tmp_path / "daily")["archive"]
+    stage = tmp_path / "stage"
+
+    def fail_sync(path):
+        raise OSError("disk failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backups, "sync_directory", fail_sync)
+        with pytest.raises(OSError, match="disk failure"):
+            backups.restore_archive(archive, stage)
+    assert not stage.exists()
+    assert backups.restore_archive(archive, stage)["tables"] == {"articles": 1}
 
 
 def test_symlink_paths_fail_closed(tmp_path):
@@ -164,6 +263,7 @@ def test_changed_legacy_snapshot_is_not_removed(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="snapshot changed"):
         backups.archive_legacy(source, root)
     assert source.exists()
+    assert not list(root.glob("old.db.gz*"))
 
 
 def test_failed_compression_keeps_original_and_existing_archive(tmp_path):
@@ -251,6 +351,98 @@ def test_new_sidecar_during_verification_preserves_original(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="sidecar"):
         backups.archive_legacy(source, root)
     assert source.exists()
+    assert not list(root.glob("old.db.gz*"))
+    journal = root / "old.db-journal"
+    assert journal.read_bytes() == b"unexpected journal"
+    journal.unlink()  # Remove only the injected test fixture.
+    monkeypatch.setattr(backups, "verify_archive", original_verify)
+    result = backups.archive_legacy(source, root)
+    assert original_verify(result["archive"])["tables"] == {"articles": 1}
+
+
+def test_legacy_manifest_collision_preserves_foreign_file(tmp_path, monkeypatch):
+    import scripts.database_backups as backups
+
+    root = tmp_path / "ops" / "deploy-backups"
+    root.mkdir(parents=True)
+    source = root / "old.db"
+    make_database(source)
+    old = time.time() - 100 * 86400
+    os.utime(source, (old, old))
+    manifest = root / "old.db.gz.json"
+    link = os.link
+
+    def collide(src, dst):
+        if dst == manifest:
+            manifest.write_bytes(b"other job")
+        link(src, dst)
+
+    monkeypatch.setattr(os, "link", collide)
+    with pytest.raises(FileExistsError):
+        backups.archive_legacy(source, root)
+    assert source.exists()
+    assert not (root / "old.db.gz").exists()
+    assert manifest.read_bytes() == b"other job"
+
+
+@pytest.mark.parametrize("change", ["source", "sidecar", "archive"])
+def test_legacy_change_during_publication_keeps_original(tmp_path, monkeypatch, change):
+    import scripts.database_backups as backups
+
+    root = tmp_path / "ops" / "deploy-backups"
+    root.mkdir(parents=True)
+    source = root / "old.db"
+    make_database(source)
+    old = time.time() - 100 * 86400
+    os.utime(source, (old, old))
+    archive = root / "old.db.gz"
+    sync = backups.sync_directory
+
+    def change_during_sync(path):
+        if path == root and (root / "old.db.gz.json").exists():
+            if change == "source":
+                os.utime(source, None)
+            elif change == "sidecar":
+                (root / "old.db-journal").touch()
+            else:
+                archive.unlink()
+                archive.write_bytes(b"other job")
+        sync(path)
+
+    monkeypatch.setattr(backups, "sync_directory", change_during_sync)
+    with pytest.raises(ValueError, match="changed"):
+        backups.archive_legacy(source, root)
+    assert source.exists()
+    assert not (root / "old.db.gz.json").exists()
+    if change == "archive":
+        assert archive.read_bytes() == b"other job"
+    else:
+        assert not archive.exists()
+
+
+def test_legacy_unlink_failure_is_retryable(tmp_path, monkeypatch):
+    import scripts.database_backups as backups
+
+    root = tmp_path / "ops" / "deploy-backups"
+    root.mkdir(parents=True)
+    source = root / "old.db"
+    make_database(source)
+    old = time.time() - 100 * 86400
+    os.utime(source, (old, old))
+    unlink = Path.unlink
+
+    def refuse(path, *args, **kwargs):
+        if path == source:
+            raise PermissionError("test refusal")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refuse)
+        with pytest.raises(PermissionError, match="test refusal"):
+            backups.archive_legacy(source, root)
+    assert source.exists()
+    assert not list(root.glob("old.db.gz*"))
+    assert backups.archive_legacy(source, root)["tables"] == {"articles": 1}
 
 
 def test_idle_wal_snapshot_is_archived_without_changing_database_bytes(tmp_path):
