@@ -158,30 +158,102 @@ curl -I https://techcrunch.com/feed/
 
 ---
 
-### Runbook C — Database issues
+### Runbook C: Database Recovery
+
+**A lock is not corruption.** Check free disk space, active writers and job
+overlap before considering a restore. Never copy just the live main database:
+committed changes can still reside in the WAL. Do not delete or truncate sidecars.
+Use the reviewed helper and Python 3.11+ as described in the
+[deployment guide](DEPLOYMENT.md#database-backup-script). If the helper is
+missing, stop; do not improvise.
+
+**Take a current snapshot if the database is readable.** As the application
+account, use SQLite's online backup helper in a new private destination, not
+the daily retention directory. Check free space for staging and verification:
 
 ```bash
-# 1. Check if DB is accessible
-sqlite3 /home/dailyai/dailyaiwire.news/news.db ".tables"
-
-# 2. If "database is locked" error:
-sudo supervisorctl stop dailyaiwire
-cp news.db news.db.backup_$(date +%Y%m%d_%H%M%S)
-# Check for orphaned connections
-fuser news.db
-sudo supervisorctl start dailyaiwire
-
-# 3. If database is corrupted:
-sqlite3 news.db "PRAGMA integrity_check;"
-# If corruption found, restore from backup:
-ls /home/dailyai/backups/
-sudo supervisorctl stop dailyaiwire
-cp /home/dailyai/backups/news_[LATEST].db news.db
-sudo supervisorctl start dailyaiwire
-
-# 4. Verify restore
-python qa_monitor.py https://dailyaiwire.news
+(
+  set -eu
+  umask 077
+  cd /home/dailyai/dailyaiwire.news
+  dest=$(mktemp -d /home/dailyai/backups/incident-db.XXXXXXXX)
+  /usr/bin/python3 scripts/database_backups.py backup news.db "$dest"
+)
 ```
+
+**Choose and verify before cutover.** Select an exact known-good archive and
+its companion `.db.gz.json` manifest from trusted storage. Do not assume the
+newest backup predates the incident. Record its timestamp and the window
+of edits, signups and deliveries that would be rolled back. The incident
+commander must accept that loss or
+choose another recovery point. Run the following with `ARCHIVE` set to the
+absolute path of the chosen archive. Verification decompresses privately and
+checks archive and database hashes, integrity, schema and table counts. It
+does not replace the active database. Stop on any error or missing manifest.
+
+```bash
+(
+  set -eu
+  cd /home/dailyai/dailyaiwire.news
+  /usr/bin/python3 scripts/database_backups.py verify "${ARCHIVE:?select a verified recovery point}"
+)
+```
+
+**Stage a verified restore.** The previous `verify` command discards its
+temporary database. To produce a usable copy, run the following as `dailyai`
+with the same trusted `ARCHIVE`. Use a private parent on the same filesystem
+as the application database, outside the web root and daily retention path.
+Check available space and keep outbound traffic disabled during a drill.
+
+```bash
+(
+  set -eu
+  umask 077
+  cd /home/dailyai/dailyaiwire.news
+  stage=$(mktemp -d /home/dailyai/backups/restore.XXXXXXXX)
+  /usr/bin/python3 scripts/database_backups.py restore "${ARCHIVE:?select a verified recovery point}" "$stage/verified"
+)
+```
+
+Only proceed on exit zero. Record the absolute `restored` path and
+`database_sha256` from the JSON report. The command repeats verification
+and retains `verified/news.db` (0600) inside a new directory (0700).
+Existing destinations and symlink paths are rejected. It does not stop
+services, change the live database or start any jobs. On failure, stop and
+investigate; do not install partial output. For a drill, compare expected
+records offline, then securely dispose of the private drill copy. Stop here.
+
+**Approved database cutover only.** Rehearse these steps on an isolated copy
+with outbound traffic disabled. A code or configuration rollback does not
+require restoring the database.
+
+1. Block public/admin writes outside the app. Record which jobs are enabled.
+   Pause external publishers, confirmation cron, weekly timer, backups and
+   other jobs that access the DB; drain in-flight workers, including any
+   broadcast or weekly oneshot already running. Stop the Supervisor fetcher
+   and systemd web service. Confirm no processes hold the DB or its sidecars.
+   If a writer or external send cannot be accounted for, do not cut over.
+2. Preserve the stopped database and all existing WAL/SHM/journal sidecars
+   together in a private rollback directory, with ownership and permissions.
+   Leave this set untouched. Recheck the staged file against the trusted
+   manifest's `database_sha256`, its owner, mode and filesystem. Confirm
+   neither the staged nor active path has leftover sidecars and the old
+   main file has been moved out of the way. Only then atomically rename
+   the verified file into place on the same filesystem as `news.db`,
+   owned by the application account with mode 0600.
+3. Start only the web service behind the write block; check origin `/health`
+   and a known public article. Compare restored state to the chosen recovery
+   point. If checks fail, stop web, set aside the entire failed generation
+   and restore the preserved set together. Do not mix generations.
+4. Reconcile sends, confirmations, suppressions, opt-outs and posts after the
+   recovery point against provider receipts. Never replay an uncertain send
+   or re-enable mailing from an old subscriber list by default. Restore only
+   previously enabled jobs, one owner per job, and lift the write block after
+   reconciliation. Keep the rollback set until the incident is closed.
+
+A database restore alone does not recover media, vectors, workflow state or
+a failed VPS disk. Verify separate backups for those assets before declaring
+recovery complete.
 
 ---
 
@@ -352,7 +424,7 @@ These are the highest-value investments to improve your incident posture:
 |----------|--------|-----|
 | **P0** | Set up uptime monitoring (UptimeRobot, BetterStack — free tiers available) | Currently you'd only know the site is down if a reader tells you |
 | **P0** | Add email/SMS alerting when Gunicorn or Nginx fails | Supervisor can restart processes but won't alert you |
-| **P1** | Verify daily DB backup cron is actually running | `backup_db.sh` exists but confirm it's in crontab |
+| **P1** | Verify the last successful daily online backup and perform an isolated restore drill | A configured cron entry alone is not recovery evidence |
 | **P1** | Add a `/health` endpoint to your Flask app for monitoring pings | Easier to check than scraping the homepage |
 | **P1** | Document your Gemini API quota limit and reset time | Quota exhaustion is your most likely SEV2 failure mode |
 | **P2** | Set up Nginx access log alerting for spike in 5xx errors | Early warning before a full outage |

@@ -1,6 +1,24 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-14T09:38:28+01:00 - Distinguish legacy cleanup warnings from archival failure
+
+Once the historical snapshot has been unlinked, the archive and manifest
+must remain available. On a subsequent cleanup error, report a warning only
+if the pair still verifies against the original report. Otherwise stop for
+manual recovery. Never retry archival automatically. Daily snapshots and
+restore staging are unchanged.
+
+## 2026-12-14T02:36:06+01:00 - Separate verified restore staging from database cutover
+
+Keep verification temporary by default. The explicit restore command uses
+the same checks and retains only a verified file in a new private directory.
+It never overwrites a database or controls services. Legacy archival stages
+privately, checks for source and sidecar changes before removal, and cleans
+up only its own links on recoverable publication failures. Older archive
+pairs need no migration. Reverting the change removes the staging command;
+use verification only until a reviewed staging procedure is available.
+
 ## 2026-12-14T01:08:05+01:00 - Keep public Signal editions safe after withdrawals
 
 Count distinct published stories on the homepage, in the archive and on the
