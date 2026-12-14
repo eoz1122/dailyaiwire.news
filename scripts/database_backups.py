@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import time
 
@@ -267,6 +268,38 @@ def _publish_legacy(database, staged, archive):
         raise
 
 
+def _prepare_legacy(database, before, guard, staged):
+    # Coordinate with SQLite, not just this script's flock. A WAL writer can
+    # otherwise commit without changing the main-file hash or timestamps.
+    guard.execute("PRAGMA locking_mode=EXCLUSIVE")
+    guard.execute("BEGIN EXCLUSIVE")
+    owned_wal = Path(str(database) + "-wal")
+    wal_identity = None
+    if owned_wal.exists():
+        info = owned_wal.stat()
+        if owned_wal.is_symlink() or info.st_size:
+            raise ValueError("snapshot has an unexpected WAL sidecar")
+        wal_identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+    report = compress_verified(database, staged)
+    verify_archive(staged)
+    if file_hash(database) != report["database_sha256"]:
+        raise ValueError("snapshot checksum changed; original retained")
+    _check_snapshot(database, before, wal_identity)
+    return report, owned_wal, wal_identity
+
+
+def _remove_guard_wal(owned_wal, wal_identity):
+    # SQLite may leave its own empty WAL after the main file is unlinked.
+    try:
+        info = owned_wal.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(info.st_mode) or info.st_size
+            or (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns) != wal_identity):
+        raise ValueError("unexpected sidecar retained after archival")
+    owned_wal.unlink()
+
+
 def archive_legacy(database, allowed_root):
     root = checked_path(allowed_root)
     database = checked_path(database)
@@ -282,42 +315,44 @@ def archive_legacy(database, allowed_root):
         if sidecar.exists() or sidecar.is_symlink():
             raise ValueError("snapshot has a SQLite sidecar")
     archive = Path(str(database) + ".gz")
-    with (
-        locked(root),
-        tempfile.TemporaryDirectory(prefix=".archive-", dir=database.parent) as staging,
-        closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=1)) as guard,
-    ):
-        # Coordinate with SQLite, not just this script's flock. A WAL writer can
-        # otherwise commit without changing the main-file hash or timestamps.
-        guard.execute("PRAGMA locking_mode=EXCLUSIVE")
-        guard.execute("BEGIN EXCLUSIVE")
-        owned_wal = Path(str(database) + "-wal")
-        wal_identity = None
-        if owned_wal.exists():
-            info = owned_wal.stat()
-            if owned_wal.is_symlink() or info.st_size:
-                raise ValueError("snapshot has an unexpected WAL sidecar")
-            wal_identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
-        staged = Path(staging) / archive.name
-        report = compress_verified(database, staged)
-        verify_archive(staged)
-        if file_hash(database) != report["database_sha256"]:
-            raise ValueError("snapshot checksum changed; original retained")
-        _check_snapshot(database, before, wal_identity)
-        with _publish_legacy(database, staged, archive):
-            _check_snapshot(database, before, wal_identity)
-            database.unlink()
-        # Closing after unlink cannot let SQLite remove its own empty WAL by
-        # name. Remove only that exact recorded inode, never an unknown sidecar.
-        guard.close()
-        if wal_identity is not None and (owned_wal.exists() or owned_wal.is_symlink()):
-            info = owned_wal.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_size
-                    or (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns) != wal_identity):
-                raise ValueError("unexpected sidecar retained after archival")
-            owned_wal.unlink()
-        sync_directory(database.parent)
-        return {**report, "archive": str(archive), "reclaimed_bytes": before.st_size - archive.stat().st_size}
+    removed = False
+    try:
+        with locked(root), tempfile.TemporaryDirectory(
+            prefix=".archive-", dir=database.parent
+        ) as staging:
+            try:
+                with closing(sqlite3.connect(
+                    database.as_uri() + "?mode=rw", uri=True, timeout=1
+                )) as guard:
+                    staged = Path(staging) / archive.name
+                    report, owned_wal, wal_identity = _prepare_legacy(database, before, guard, staged)
+                    with _publish_legacy(database, staged, archive):
+                        _check_snapshot(database, before, wal_identity)
+                        database.unlink()
+                        removed = True
+                _remove_guard_wal(owned_wal, wal_identity)
+            finally:
+                if removed:
+                    sync_directory(database.parent)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        if not removed:
+            raise
+        # The source is gone. Never roll back the published pair or suggest a retry.
+        try:
+            if verify_archive(archive) != report:
+                raise ValueError("published manifest changed")
+        except Exception as verification_error:
+            raise RuntimeError(
+                f"original removed; cannot verify {archive}; do not retry, preserve both files for recovery"
+            ) from verification_error
+        return {
+            **report, "archive": str(archive), "status": "archived_with_warnings",
+            "warning": f"Archive reverified; do not retry. Inspect cleanup: {error}",
+        }
+    return {
+        **report, "archive": str(archive), "status": "archived",
+        "reclaimed_bytes": before.st_size - report["archive_bytes"],
+    }
 
 
 def main():
@@ -344,6 +379,8 @@ def main():
         result = restore_archive(args.archive, args.destination)
     else:
         result = archive_legacy(args.database, args.allowed_root)
+        if result["status"] == "archived_with_warnings":
+            print(result["warning"], file=sys.stderr)
     print(json.dumps(result, sort_keys=True))
 
 

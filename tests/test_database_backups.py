@@ -445,20 +445,108 @@ def test_legacy_unlink_failure_is_retryable(tmp_path, monkeypatch):
     assert backups.archive_legacy(source, root)["tables"] == {"articles": 1}
 
 
-def test_idle_wal_snapshot_is_archived_without_changing_database_bytes(tmp_path):
-    from scripts.database_backups import archive_legacy
-
+@pytest.fixture
+def cold_wal_snapshot(tmp_path):
     root = tmp_path / "ops" / "deploy-backups"
     root.mkdir(parents=True)
     source = root / "old.db"
     make_database(source)
-    connection = sqlite3.connect(source)
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.close()
-    original = source.read_bytes()
+    with closing(sqlite3.connect(source)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
     old = time.time() - 100 * 86400
     os.utime(source, (old, old))
-    archive = Path(archive_legacy(source, root)["archive"])
+    return source
+
+
+@pytest.mark.parametrize("failure", ["sync", "close", "foreign_wal", "new_wal", "staging_cleanup"])
+def test_legacy_after_removal_warns_without_losing_archive(
+    cold_wal_snapshot, failure, monkeypatch, capsys
+):
+    import scripts.database_backups as backups
+
+    source = cold_wal_snapshot
+    root = source.parent
+    if failure == "new_wal":
+        with closing(sqlite3.connect(source)) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
+        old = time.time() - 100 * 86400
+        os.utime(source, (old, old))
+    original = source.read_bytes()
+    wal = root / "old.db-wal"
+    sync = backups.sync_directory
+    connect = sqlite3.connect
+    cleanup = backups.tempfile.TemporaryDirectory.cleanup
+
+    def fail_final_sync(path):
+        if failure == "sync" and path == root and not source.exists():
+            raise OSError("final sync failed")
+        sync(path)
+
+    class Guard(sqlite3.Connection):
+        def close(self):
+            super().close()
+            if not source.exists():
+                if failure == "close":
+                    raise sqlite3.OperationalError("guard close failed")
+                if failure in ("foreign_wal", "new_wal"):
+                    wal.write_bytes(b"unexpected WAL")
+
+    def connect_guard(path, **kwargs):
+        if "?mode=rw" in path:
+            kwargs["factory"] = Guard
+        return connect(path, **kwargs)
+
+    def fail_staging_cleanup(directory):
+        cleanup(directory)
+        if failure == "staging_cleanup" and Path(directory.name).name.startswith(".archive-"):
+            raise OSError("staging cleanup failed")
+
+    monkeypatch.setattr(backups, "sync_directory", fail_final_sync)
+    monkeypatch.setattr(sqlite3, "connect", connect_guard)
+    monkeypatch.setattr(backups.tempfile.TemporaryDirectory, "cleanup", fail_staging_cleanup)
+    monkeypatch.setattr(sys, "argv", ["database_backups.py", "archive-legacy", str(source), str(root)])
+    backups.main()
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert result["status"] == "archived_with_warnings"
+    assert "do not retry" in output.err.lower()
+    assert not source.exists()
+    archive = Path(result["archive"])
+    assert backups.verify_archive(archive)["database_sha256"] == result["database_sha256"]
+    assert gzip.decompress(archive.read_bytes()) == original
+    if failure in ("foreign_wal", "new_wal"):
+        assert wal.read_bytes() == b"unexpected WAL"
+
+
+def test_legacy_after_removal_never_reports_unverified_pair(cold_wal_snapshot, monkeypatch):
+    import scripts.database_backups as backups
+
+    source = cold_wal_snapshot
+    archive = source.parent / "old.db.gz"
+    sync = backups.sync_directory
+
+    def damage_at_final_sync(path):
+        if path == source.parent and not source.exists():
+            archive.write_bytes(b"corrupt")
+            raise OSError("final sync failed")
+        sync(path)
+
+    monkeypatch.setattr(backups, "sync_directory", damage_at_final_sync)
+    with pytest.raises(RuntimeError, match="original removed.*do not retry"):
+        backups.archive_legacy(source, source.parent)
+    assert not source.exists()
+    assert archive.exists() and Path(str(archive) + ".json").exists()
+
+
+def test_idle_wal_snapshot_is_archived_without_changing_database_bytes(cold_wal_snapshot):
+    from scripts.database_backups import archive_legacy
+
+    source = cold_wal_snapshot
+    root = source.parent
+    original = source.read_bytes()
+    result = archive_legacy(source, root)
+    assert result["status"] == "archived"
+    archive = Path(result["archive"])
     assert gzip.decompress(archive.read_bytes()) == original
     assert {p.name for p in root.iterdir()} == {
         ".backup.lock", "old.db.gz", "old.db.gz.json",

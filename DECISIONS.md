@@ -1,6 +1,14 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-14T09:38:28+01:00 - Distinguish legacy cleanup warnings from archival failure
+
+Once the historical snapshot has been unlinked, the archive and manifest
+must remain available. On a subsequent cleanup error, report a warning only
+if the pair still verifies against the original report. Otherwise stop for
+manual recovery. Never retry archival automatically. Daily snapshots and
+restore staging are unchanged.
+
 ## 2026-12-14T02:36:06+01:00 - Separate verified restore staging from database cutover
 
 Keep verification temporary by default. The explicit restore command uses

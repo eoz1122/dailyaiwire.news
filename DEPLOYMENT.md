@@ -479,6 +479,19 @@ It stages the pair privately and checks the source and sidecars before and
 after publication. If it fails, investigate first. Never delete an existing
 archive, manifest or SQLite sidecar just to force a retry.
 
+For manual legacy archival, check the JSON `status` and stderr:
+
+- `archived`: the archive and manifest were verified and cleanup completed.
+- `archived_with_warnings` (exit zero): the original was removed, but a
+  cleanup step failed. The pair passed a second verification. Do not retry
+  archival. Keep both files, inspect any residual sidecars and investigate
+  the warning. A failed directory sync means the removal may not survive
+  a crash. Recheck the filesystem and run `verify` after resolving the fault.
+- Nonzero exit: stop. If the original is gone or its state is uncertain,
+  preserve all remaining files for recovery. Do not rerun archival. If the
+  original is intact, confirm the fault is fixed and no output pair or
+  unexpected sidecars remain before considering a retry.
+
 ### Restore Drill and Recovery
 
 Select a trusted `.db.gz` archive and keep its matching `.db.gz.json`
