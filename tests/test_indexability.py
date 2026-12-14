@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
 
 def _article(**overrides):
@@ -126,8 +126,7 @@ def test_sitemap_core_uses_indexability_gate(client):
     conn.commit()
 
     promoted = promote_next_article(
-        target_day=date(2026, 4, 30),
-        as_of=datetime(2026, 4, 30, 14, 0, tzinfo=timezone.utc),
+        as_of=datetime(2026, 4, 28, 14, 0, tzinfo=timezone.utc),
         conn=conn,
     )
     conn.close()

@@ -1,15 +1,15 @@
-"""Persistent, demand-led article promotion for Google recovery mode."""
+"""Persistent same-day article promotion for Google recovery mode."""
 from __future__ import annotations
 
 import sqlite3
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 
 from db import get_db_connection
 from services.indexability import score_article
 
 
-PROMOTION_FRESHNESS_DAYS = 30
+READER_PICKS_PAGE_SIZE = 30
 
 
 def ensure_google_index_promotions_table(conn: Optional[sqlite3.Connection] = None) -> None:
@@ -63,17 +63,15 @@ def promote_next_article(
     as_of: Optional[datetime] = None,
     conn: Optional[sqlite3.Connection] = None,
 ):
-    """Promote at most one strong article after a 24-hour observation window."""
+    """Keep the first qualifying cycle's best available story for the UTC day."""
     as_of = as_of or datetime.now(timezone.utc)
     if as_of.tzinfo is None:
         as_of = as_of.replace(tzinfo=timezone.utc)
     else:
         as_of = as_of.astimezone(timezone.utc)
     target_day = target_day or as_of.date()
-    published_before = (as_of - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-    recent_cutoff = (as_of - timedelta(days=PROMOTION_FRESHNESS_DAYS)).strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+    if target_day != as_of.date():
+        raise ValueError("Promotion day must match the UTC selection time")
     owns_connection = conn is None
     if conn is None:
         conn = get_db_connection()
@@ -100,26 +98,22 @@ def promote_next_article(
             FROM articles a
             LEFT JOIN google_index_promotions p ON p.article_id = a.id
             WHERE a.is_published = 1
-              AND a.published_at IS NOT NULL
-              AND datetime(replace(a.published_at, 'T', ' ')) <= datetime(?)
+              AND trim(a.slug) != '' AND trim(a.title) != ''
+              AND julianday(a.published_at) BETWEEN julianday(?) AND julianday(?)
               AND p.article_id IS NULL
-            ORDER BY CASE
-                         WHEN datetime(replace(a.published_at, 'T', ' ')) >= datetime(?)
-                         THEN 0 ELSE 1
-                     END,
-                     COALESCE(a.verified_views, 0) DESC,
-                     COALESCE(a.views, 0) DESC,
-                     (a.importance_score * COALESCE(a.compass_score, 0.7)) DESC,
-                     a.published_at DESC,
-                     a.id DESC
+            ORDER BY verified_views DESC, julianday(a.published_at) DESC, a.id DESC
             """,
-            (published_before, recent_cutoff),
-        ).fetchall()
-
-        selected = next(
-            (candidate for candidate in candidates if score_article(dict(candidate)).sitemap_eligible),
-            None,
+            (target_day.isoformat(), as_of.isoformat()),
         )
+
+        # Preserve SQL tie-breaks without requiring a new story to have traffic.
+        selected = None
+        best_score = -1
+        for candidate in candidates:
+            quality = score_article(dict(candidate))
+            if quality.sitemap_eligible and quality.score > best_score:
+                selected = candidate
+                best_score = quality.score
         if selected is None:
             conn.commit()
             return None
@@ -187,10 +181,13 @@ def fetch_promoted_articles(
 
     try:
         query = """
-        SELECT a.*, p.promoted_on
+        SELECT a.id, a.slug, a.title, a.image, a.category, a.published_at,
+               p.promoted_on
         FROM google_index_promotions p
         JOIN articles a ON a.id = p.article_id
         WHERE a.is_published = 1
+          AND trim(a.slug) != '' AND trim(a.title) != ''
+          AND julianday(a.published_at) <= julianday('now')
         ORDER BY p.promoted_on DESC, p.id DESC
         """
         params: tuple[Any, ...] = ()

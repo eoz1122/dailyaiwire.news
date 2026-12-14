@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% set heading = "Reader Picks" ~ (" | Page " ~ page if page > 1 else "") ~ " | DailyAIWire" %}
+{% block title %}{{ heading }}{% endblock %}
+{% block meta_title %}{{ heading }}{% endblock %}
+{% block og_title %}{{ heading }}{% endblock %}
+{% block twitter_title %}{{ heading }}{% endblock %}
+{% block meta_description %}Browse DailyAIWire's selected AI reporting by date and topic.{% if picks %} Selections from {{ picks[-1].promoted_on }} to {{ picks[0].promoted_on }}.{% endif %}{% endblock %}
+
+{% block head_extra %}
+<style nonce="{{ csp_nonce() }}">
+    .picks { max-width: 56rem; margin: 0 auto; padding: 2rem 1rem 4rem; overflow-wrap: anywhere; }
+    .picks h1 { font-size: clamp(2.4rem, 7vw, 4rem); line-height: 1.1; letter-spacing: -.04em; font-weight: 900; }
+    .picks header { padding-bottom: 1.5rem; border-bottom: 3px solid var(--accent-blue); }
+    .picks header p, .picks time { color: var(--text-secondary); }
+    .picks header p { margin-top: .5rem; }
+    .picks li { display: grid; gap: .5rem; padding: 1.25rem 0; border-bottom: 1px solid var(--border-color); }
+    .picks time { font: .875rem/1.6 monospace; }
+    .picks small { font-size: .75rem; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
+    .picks h2 { font-size: 1.3rem; line-height: 1.25; margin-top: .25rem; font-weight: 750; }
+    .picks a { color: var(--text-primary); }
+    .picks a:hover, .picks a:focus-visible { text-decoration: underline; }
+    .picks nav { margin-top: 2rem; display: flex; flex-wrap: wrap; gap: .5rem; }
+    .picks nav > * { min-width: 2.75rem; padding: .625rem; text-align: center; border: 1px solid var(--border-color); border-radius: .5rem; }
+    .picks [aria-current] { background: var(--accent-blue); color: white; }
+    @media (min-width: 40rem) { .picks li { grid-template-columns: 9rem 1fr; } }
+</style>
+{% endblock %}
+
+{% block content %}
+<section class="picks" aria-labelledby="archive-title">
+    <header>
+        <h1 id="archive-title">Reader Picks</h1>
+        <p>Selected AI reporting, newest picks first.</p>
+    </header>
+    {% if picks %}
+    <ol>
+        {% for pick in picks %}
+        <li>
+            <time datetime="{{ pick.promoted_on }}">{{ pick.promoted_on }}</time>
+            <div>
+                <small>{{ pick.category }}</small>
+                <h2><a href="{{ url_for('public.article', slug=pick.slug) }}">{{ pick.title }}</a></h2>
+            </div>
+        </li>
+        {% endfor %}
+    </ol>
+    {% if page_count > 1 %}
+    <nav aria-label="Reader Picks pages">
+        {% for number in range(1, page_count + 1) %}
+        {% if number == page %}
+        <span aria-current="page">{{ page }}</span>
+        {% else %}
+        <a href="{{ url_for('public.reader_picks', page=number) }}" aria-label="Page {{ number }}">{{ number }}</a>
+        {% endif %}
+        {% endfor %}
+    </nav>
+    {% endif %}
+    {% else %}
+    <p>No picks yet. <a href="/" class="underline">Read the latest news</a>.</p>
+    {% endif %}
+</section>
+{% endblock %}

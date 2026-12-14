@@ -19,7 +19,9 @@ from db import get_db_connection, is_database_busy
 from services.article_redirects import find_article_redirect
 from services.confirmation_receipts import ensure_generation_scope
 from services.editorials import get_db_blog_posts
-from services.indexing_promotions import fetch_promoted_articles, is_article_promoted
+from services.indexing_promotions import (
+    READER_PICKS_PAGE_SIZE, fetch_promoted_articles, is_article_promoted,
+)
 from services.mail_admission import require_mail_admission
 from services.newsletter_visibility import public_editions
 from services.resend_webhooks import ensure_resend_webhook_schema
@@ -632,15 +634,7 @@ def index():
     reader_picks = []
     if page == 1 and not q and not cat_arg:
         try:
-            for article_row in fetch_promoted_articles(conn=conn, limit=3):
-                reader_pick = dict(article_row)
-                try:
-                    reader_pick['design_tokens'] = json.loads(
-                        reader_pick.get('design_tokens') or '{}'
-                    )
-                except (ValueError, json.JSONDecodeError, TypeError):
-                    reader_pick['design_tokens'] = {}
-                reader_picks.append(reader_pick)
+            reader_picks = fetch_promoted_articles(conn=conn, limit=3)
         except Exception as reader_pick_err:
             logger.warning("Reader Picks unavailable: %s", reader_pick_err)
 
@@ -716,6 +710,23 @@ def index():
     return response
 
 
+@public_bp.route('/reader-picks', defaults={'page': 1})
+@public_bp.route('/reader-picks/page/<int:page>')
+def reader_picks(page):
+    picks = fetch_promoted_articles()
+    page_count = max(1, math.ceil(len(picks) / READER_PICKS_PAGE_SIZE))
+    if page < 1 or page > page_count:
+        abort(404)
+    canonical_path = url_for('public.reader_picks', page=page)
+    if request.path != canonical_path:
+        return redirect(canonical_path, code=301)
+    start = (page - 1) * READER_PICKS_PAGE_SIZE
+    return render_template(
+        'reader_picks.html', picks=picks[start:start + READER_PICKS_PAGE_SIZE],
+        page=page, page_count=page_count, force_noindex=not picks,
+    )
+
+
 @public_bp.route('/how-it-works')
 def how_it_works():
     return render_template('how_it_works.html')
@@ -757,31 +768,29 @@ def article(slug):
     except (ValueError, json.JSONDecodeError, TypeError, KeyError):
         d['mermaid_diagram'] = None
 
-    # Prefer index-selected pages while preserving category and cross-category variety.
+    # Link nearby reporting instead of pointing every historical page at today's picks.
     conn = get_db_connection()
-    same_cat = conn.execute('''
-        SELECT a.title, a.slug, a.image, a.category, a.published_at, a.gist,
-               CASE WHEN p.article_id IS NULL THEN 0 ELSE 1 END AS is_reader_pick
-        FROM articles a
-        LEFT JOIN google_index_promotions p ON p.article_id = a.id
-        WHERE a.category = ? AND a.id != ? AND a.is_published = 1
-          AND replace(a.published_at, 'T', ' ') <= datetime('now')
-        ORDER BY is_reader_pick DESC, a.published_at DESC LIMIT 3
-    ''', (d['category'], d['id'])).fetchall()
-
-    cross_cat = conn.execute('''
-        SELECT a.title, a.slug, a.image, a.category, a.published_at, a.gist,
-               CASE WHEN p.article_id IS NULL THEN 0 ELSE 1 END AS is_reader_pick
-        FROM articles a
-        LEFT JOIN google_index_promotions p ON p.article_id = a.id
-        WHERE a.category != ? AND a.id != ? AND a.is_published = 1
-          AND replace(a.published_at, 'T', ' ') <= datetime('now')
-        ORDER BY is_reader_pick DESC, a.published_at DESC LIMIT 3
-    ''', (d['category'], d['id'])).fetchall()
-    conn.close()
+    related_rows = []
+    try:
+        for same_category in (True, False):
+            related_rows.extend(conn.execute('''
+                SELECT a.title, a.slug, a.image, a.category, a.published_at, a.gist,
+                       p.article_id IS NOT NULL AS is_reader_pick
+                FROM articles a
+                LEFT JOIN google_index_promotions p ON p.article_id = a.id
+                WHERE (a.category = ?) = ? AND a.id != ? AND a.is_published = 1
+                  AND trim(a.slug) != '' AND trim(a.title) != ''
+                  AND julianday(a.published_at) <= julianday('now')
+                ORDER BY is_reader_pick DESC,
+                         abs(julianday(a.published_at) - julianday(?)),
+                         a.published_at DESC, a.id DESC
+                LIMIT 3
+            ''', (d['category'], same_category, d['id'], d['published_at'])))
+    finally:
+        conn.close()
 
     related_articles = []
-    for r in list(same_cat) + list(cross_cat):
+    for r in related_rows:
         rd = dict(r)
         if rd['image'] and not rd['image'].startswith('http') and not rd['image'].startswith('/'):
             rd['image'] = '/' + rd['image']

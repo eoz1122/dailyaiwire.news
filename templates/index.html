@@ -591,10 +591,10 @@ Google Gemini.{% endif %}{% endblock %}
     <section data-reader-picks="true" class="mb-6 md:mb-8 lg:col-span-3" aria-labelledby="reader-picks-title">
         <div class="flex items-end justify-between gap-4 mb-3">
             <div>
-                <p class="text-blue-600 text-[10px] font-black uppercase tracking-[0.22em]">Reader validated</p>
+                <p class="text-blue-600 text-[10px] font-black uppercase tracking-[0.22em]">Daily selection</p>
                 <h2 id="reader-picks-title" class="text-xl sm:text-2xl font-black text-[var(--text-primary)] tracking-tight">Reader Picks</h2>
             </div>
-            <p class="hidden sm:block max-w-md text-right text-xs text-[var(--text-secondary)]">Most-read analysis selected after verified reader activity.</p>
+            <a href="/reader-picks" class="text-sm font-bold text-blue-600 underline">All Reader Picks</a>
         </div>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
             {% for art in reader_picks %}

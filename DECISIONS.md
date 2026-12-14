@@ -1,6 +1,23 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-15T00:32:43+01:00 - Promote same-day stories and link the Reader Picks archive
+
+Replace the 24-hour wait and backlog fallback with a check after ingestion
+and deduplication, including idle cycles for scheduled releases. The first
+qualifying cycle selects the highest indexability score published so far
+that UTC day. Verified views, recency and ID break ties. Keep the existing
+quality gate and unique daily slot. An empty day is not backfilled, and
+withdrawing a pick does not free its slot.
+
+Link the server-rendered /reader-picks archive from home and article pages.
+List nonempty pages of 30 public picks in the core sitemap. Prefer picks
+near each article's publication time in both related coverage groups.
+This changes discovery and eligibility, not Google's indexing decisions.
+
+Rollback: revert this change in web and fetcher together. No schema change
+or rewrite of existing promotion records is required.
+
 ## 2026-12-14T09:38:28+01:00 - Distinguish legacy cleanup warnings from archival failure
 
 Once the historical snapshot has been unlinked, the archive and manifest
