@@ -21,7 +21,7 @@
             </span>
             <span class="text-zinc-700">•</span>
             <span class="text-[11px] font-bold text-blue-500">
-                {{ articles|length }} stories curated
+                {{ newsletter.article_count }} {{ 'story' if newsletter.article_count == 1 else 'stories' }} curated
             </span>
         </div>
     </div>

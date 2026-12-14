@@ -1,6 +1,16 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-14T01:08:05+01:00 - Keep public Signal editions safe after withdrawals
+
+Count distinct published stories on the homepage, in the archive and on the
+issue page. Hide the free-form introduction, previews and description if any
+reference is missing, withdrawn or unverifiable. A valid empty list still
+allows an introduction-only issue. Recompute on each render so republication
+restores the note without changing the saved edition or sending email.
+Rollback: revert the visibility helper, routes and templates together. No
+database migration is involved.
+
 ## 2026-12-13T20:10:14+01:00 - Screen validated editorial rejections for manual review
 
 Only after a valid article triage batch, screen blocked titles and the same

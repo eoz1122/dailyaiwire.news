@@ -7,6 +7,7 @@ import json
 from flask import Blueprint, render_template, abort
 from db import get_db_connection
 from helpers import format_plaintext_html
+from services.newsletter_visibility import public_editions
 
 signal_bp = Blueprint('signal', __name__)
 
@@ -27,19 +28,13 @@ def signal_archive():
         ''').fetchall()
     except Exception:
         newsletters = []
+    editions = public_editions(conn, newsletters)
     conn.close()
 
-    editions = []
-    for nl in newsletters:
-        d = dict(nl)
-        try:
-            d['article_count'] = len(json.loads(d['article_ids']))
-        except Exception:
-            d['article_count'] = 0
+    for edition in editions:
         # Truncate intro for the archive card
-        intro = d.get('intro_text', '') or ''
-        d['intro_preview'] = intro[:200] + '...' if len(intro) > 200 else intro
-        editions.append(d)
+        intro = edition['intro_text']
+        edition['intro_preview'] = intro[:200] + '...' if len(intro) > 200 else intro
 
     return render_template('signal.html', editions=editions)
 
@@ -58,22 +53,7 @@ def signal_detail(newsletter_id):
         conn.close()
         abort(404)
 
-    nl_dict = dict(nl)
-
-    # Fetch linked articles
-    articles = []
-    try:
-        article_ids = json.loads(nl_dict['article_ids'])
-        if article_ids:
-            placeholders = ', '.join(['?'] * len(article_ids))
-            rows = conn.execute(
-                f'SELECT id, slug, title, gist, category, importance_score, source, published_at '
-                f'FROM articles WHERE id IN ({placeholders})',
-                article_ids
-            ).fetchall()
-            articles = [dict(r) for r in rows]
-    except Exception:
-        pass
+    nl_dict = public_editions(conn, [nl], include_articles=True)[0]
 
     # Parse article metadata (per-article blurbs)
     article_metadata = {}
@@ -88,6 +68,6 @@ def signal_detail(newsletter_id):
 
     return render_template('signal_detail.html',
                            newsletter=nl_dict,
-                           articles=articles,
+                           articles=nl_dict['articles'],
                            article_metadata=article_metadata,
                            newsletter_intro_html=newsletter_intro_html)

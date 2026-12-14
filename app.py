@@ -497,7 +497,11 @@ def add_security_headers(response):
 
 @app.after_request
 def add_header(r):
-    # Skip if route handler already set Cache-Control explicitly
+    # Apply this boundary even to redirects, errors and explicitly cacheable exports.
+    if request.path in {"/admin", "/login", "/logout"} or request.path.startswith("/admin/"):
+        r.headers["Cache-Control"] = "private, no-store, max-age=0"
+        r.vary.add("Cookie")
+
     if 'Cache-Control' in r.headers:
         if (
             'text/html' in (r.content_type or '')

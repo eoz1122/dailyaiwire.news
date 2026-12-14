@@ -52,16 +52,18 @@
                         <h2 class="brand-font text-base md:text-lg font-bold mb-2 tracking-tight text-[var(--text-primary)] leading-snug">
                             {{ ed.subject }}
                         </h2>
+                        {% if ed.intro_preview %}
                         <p class="text-[var(--text-secondary)] text-xs md:text-sm leading-relaxed line-clamp-2 m-0">
                             {{ ed.intro_preview|replace('\n', ' ') }}
                         </p>
+                        {% endif %}
                     </div>
                     <div class="flex sm:flex-col items-center sm:items-end gap-2 flex-shrink-0">
                         <span class="text-[10px] font-bold text-zinc-500 uppercase tracking-widest">
                             {{ ed.scheduled_date[:10] if ed.scheduled_date else 'N/A' }}
                         </span>
                         <span class="text-[10px] font-bold text-blue-500 bg-blue-600/10 px-2 py-0.5 rounded-md">
-                            {{ ed.article_count }} stories
+                            {{ ed.article_count }} {{ 'story' if ed.article_count == 1 else 'stories' }}
                         </span>
                     </div>
                 </div>

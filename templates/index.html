@@ -860,7 +860,7 @@ Google Gemini.{% endif %}{% endblock %}
 
                     <div class="mt-auto border-t border-white/10 pt-5">
                         <div class="homepage-weekly-brief-meta mb-5 flex flex-wrap items-center gap-2 text-[10px] font-bold uppercase tracking-widest">
-                            <span>{{ latest_weekly_brief.article_count }} curated stories</span>
+                            <span>{{ latest_weekly_brief.article_count }} curated {{ 'story' if latest_weekly_brief.article_count == 1 else 'stories' }}</span>
                             {% if latest_weekly_brief.scheduled_date %}
                             <span aria-hidden="true">·</span>
                             <span>{{ latest_weekly_brief.scheduled_date[:10] }}</span>
