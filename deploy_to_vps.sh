@@ -181,6 +181,15 @@ run git fetch --prune "$REMOTE"
 TARGET_SHA="$(git rev-parse --verify "${TARGET_REF}^{commit}")" || fail "Cannot resolve target ref: $TARGET_REF"
 log "Target ref resolved to $TARGET_SHA"
 
+# Check both rollout and rollback before checkout can replace any live code.
+if [[ "$RESTART_FETCHER" -eq 0 ]]; then
+    git diff --quiet "$PREVIOUS_SHA" "$TARGET_SHA" -- \
+        fetcher/__init__.py services/indexing_promotions.py services/indexability.py || {
+        [[ "$?" -eq 1 ]] || fail "Could not compare Reader Picks code."
+        fail "Reader Picks code changed. Confirm ingestion is idle, then rerun with --with-fetcher (restart_fetcher=true)."
+    }
+fi
+
 SYNC_REQUIREMENTS=1
 previous_reqs="$(git show "$PREVIOUS_SHA:requirements.txt")"
 target_reqs="$(git show "$TARGET_SHA:requirements.txt")"
@@ -202,7 +211,8 @@ if [[ "$CURRENT_BRANCH" != "main" ]]; then
 fi
 
 FETCHER_CHANGED=0
-if git diff --name-only "$PREVIOUS_SHA" "$TARGET_SHA" | grep -Eq '^(fetcher\.py|fetcher/|social_distributor\.py|audio_generator\.py|remove_duplicates\.py|requirements\.txt)$'; then
+if ! git diff --quiet "$PREVIOUS_SHA" "$TARGET_SHA" -- \
+    fetcher.py fetcher/ social_distributor.py audio_generator.py remove_duplicates.py requirements.txt; then
     FETCHER_CHANGED=1
 fi
 

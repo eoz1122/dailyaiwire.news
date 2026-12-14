@@ -1,6 +1,19 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-15T00:49:46+01:00 - Isolate invalid sources and guard Reader Picks releases
+
+Reject a malformed source as an individual quality blocker rather than
+aborting selection for the entire UTC day. Rescheduling an existing pick
+keeps its slot. Before release, return a non-cacheable 404 on its HTML and
+intelligence detail URLs and omit it from the intelligence feed and total.
+Maintain the existing 410 for removed article pages.
+
+Require explicit fetcher restart approval before installing or rolling
+back promotion, scoring or fetch-cycle code. Do not silently restart an
+active fetcher. For rollback use the reviewed deploy helper from this
+release with the previous SHA and the fetcher flag. No data migration.
+
 ## 2026-12-15T00:32:43+01:00 - Promote same-day stories and link the Reader Picks archive
 
 Replace the 24-hour wait and backlog fallback with a check after ingestion

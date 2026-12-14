@@ -87,6 +87,20 @@ def test_promote_next_article_uses_verified_views_and_skips_weak_content(_patch_
     conn.close()
 
 
+def test_bad_source_does_not_cancel_an_eligible_pick(_patch_db):
+    from services.indexing_promotions import ensure_google_index_promotions_table, promote_next_article
+
+    with closing(sqlite3.connect(_patch_db)) as conn:
+        ensure_google_index_promotions_table(conn)
+        _cleanup(conn)
+        valid = _insert_article(conn, slug="promotion-test-valid", verified_views=10, views=10)
+        broken = _insert_article(conn, slug="promotion-test-broken", verified_views=0, views=0)
+        conn.execute("UPDATE articles SET source_url=? WHERE id=?", ("https://[broken/story", broken))
+        conn.commit()
+        pick = promote_next_article(as_of=datetime(2026, 7, 15, 14, tzinfo=timezone.utc), conn=conn)
+        assert pick["article_id"] == valid
+
+
 def test_promote_next_article_is_limited_to_one_new_article_per_day(_patch_db):
     from services.indexing_promotions import ensure_google_index_promotions_table, promote_next_article
 
@@ -288,6 +302,46 @@ def test_article_robots_and_sitemap_are_controlled_by_promotion(client, _patch_d
     sitemap_xml = sitemap.get_data(as_text=True)
     assert "promotion-test-indexable" in sitemap_xml
     assert "promotion-test-not-indexable-yet" not in sitemap_xml
+
+
+def test_rescheduled_pick_is_temporarily_hidden_without_freeing_slot(client, _patch_db):
+    from services.indexing_promotions import ensure_google_index_promotions_table, promote_next_article
+
+    slug = "promotion-test-rescheduled"
+    now = datetime(2026, 7, 15, 14, tzinfo=timezone.utc)
+    with closing(sqlite3.connect(_patch_db)) as conn:
+        ensure_google_index_promotions_table(conn)
+        _cleanup(conn)
+        try:
+            pick = _insert_article(conn, slug=slug, verified_views=20, views=20)
+            _insert_article(conn, slug="promotion-test-other", verified_views=1, views=1)
+            assert promote_next_article(as_of=now, conn=conn)["article_id"] == pick
+            conn.execute("UPDATE articles SET published_at='2099-01-01T12:00:00Z' WHERE id=?", (pick,))
+            conn.commit()
+            assert promote_next_article(as_of=now, conn=conn)["article_id"] == pick
+            hidden = client.get(f"/article/{slug}")
+            assert hidden.status_code == 404
+            assert hidden.cache_control.no_store
+            assert b"noindex, follow" in hidden.data
+            assert f"High-value indexing candidate {slug}".encode() not in hidden.data
+            assert b"substantive original analysis" not in hidden.data
+            assert slug.encode() not in client.get("/sitemap-core.xml").data
+            assert slug.encode() not in client.get("/reader-picks").data
+            detail = client.get(f"/api/intelligence/{slug}")
+            assert detail.status_code == 404 and detail.cache_control.no_store
+            feed = client.get("/api/intelligence").get_json()
+            assert slug not in {row["slug"] for row in feed["articles"]}
+
+            conn.execute("UPDATE articles SET published_at='2026-07-15T12:00:00Z' WHERE id=?", (pick,))
+            conn.commit()
+            released = client.get(f"/article/{slug}")
+            assert released.status_code == 200 and b'content="index, follow' in released.data
+            assert client.get(f"/api/intelligence/{slug}").status_code == 200
+            assert client.get("/api/intelligence").get_json()["meta"]["total_articles"] == (
+                feed["meta"]["total_articles"] + 1
+            )
+        finally:
+            _cleanup(conn)
 
 
 def test_homepage_and_related_section_link_to_reader_picks(client, _patch_db):

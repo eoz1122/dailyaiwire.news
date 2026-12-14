@@ -344,17 +344,30 @@ If rollback is needed, pause ingestion, run the same installer with the verified
 deploy an older requirements file as a substitute: its pin is not the observed
 VPS rollback version.
 
-The generic script defaults to a web-only deploy. If fetcher-related code changed and you intentionally want the fetcher restarted too:
+The generic script defaults to a web-only deploy. For changes to
+`fetcher/__init__.py`, `services/indexing_promotions.py` or
+`services/indexability.py`, use the reviewed deploy script from the release
+that includes the Reader Picks restart guard, not an older installed copy.
+The guard refuses both rollout and rollback without explicit fetcher restart
+approval. It does **not** check ingestion activity. Confirm ingestion is idle
+before approving either operation.
+
+For a release requiring a fetcher restart:
 
 ```bash
 ./deploy_to_vps.sh --ref origin/main --with-fetcher
 ```
 
-For an intentional rollback to a previous commit:
+For an intentional web-only rollback to a previous commit:
 
 ```bash
 ./deploy_to_vps.sh --ref <previous-sha> --allow-reset
 ```
+
+For a Reader Picks rollback, use the same reviewed helper with
+`--ref <previous-sha> --allow-reset --with-fetcher`. In either direction,
+verify web health, the new fetcher process and the next scheduled cycle.
+Do not delete or backfill promotion records.
 
 Do not rsync or copy uncommitted local files directly into production.
 
@@ -375,7 +388,8 @@ Recommended usage:
 3. Run `Deploy Production`.
 4. Deploy the exact ref or SHA you want.
 5. Leave `restart_fetcher` off for normal web-only deploys.
-6. Turn `restart_fetcher` on only when fetcher code or runtime dependencies changed.
+6. Set `restart_fetcher=true` for Reader Picks code changes after confirming
+   ingestion is idle. Leave other optional services untouched.
 
 ---
 

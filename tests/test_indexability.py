@@ -33,6 +33,15 @@ def test_indexability_score_accepts_original_high_signal_article():
     assert "deep_analysis" not in result.blockers
 
 
+def test_invalid_source_url_is_a_hard_quality_blocker():
+    from services.indexability import score_article
+
+    for url in ("https://[broken/story", "https://example.com:bad/story", "https://:443/story"):
+        result = score_article(_article(source_url=url))
+        assert not result.sitemap_eligible
+        assert "source_url" in result.blockers
+
+
 def test_indexability_score_rejects_thin_low_signal_article():
     from services.indexability import score_article
 

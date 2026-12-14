@@ -745,7 +745,8 @@ def article(slug):
         )
 
     art = conn.execute(
-        'SELECT * FROM articles WHERE slug = ? AND is_published = 1',
+        """SELECT *, julianday(published_at) <= julianday('now') AS released
+           FROM articles WHERE slug = ? AND is_published = 1""",
         (slug,),
     ).fetchone()
     conn.close()
@@ -753,6 +754,11 @@ def article(slug):
         # 410 Gone — tells Google to permanently drop this URL from index
         # (faster than 404, which Google retries for weeks)
         abort(410)
+    if not art['released']:
+        # A scheduled URL is temporarily unavailable, not permanently gone.
+        return render_template('404.html', force_noindex=True), 404, {
+            'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, follow',
+        }
     d = dict(art)
     try: d['key_details'] = json.loads(art['key_details'])
     except (ValueError, json.JSONDecodeError, TypeError, KeyError): d['key_details'] = []
