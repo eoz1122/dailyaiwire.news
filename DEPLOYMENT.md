@@ -475,6 +475,9 @@ archive and manifest. A cron entry or timestamp alone does not prove a
 recoverable backup. Investigate nonzero exits, including lock contention,
 timeouts, corruption and disk exhaustion. Do not schedule `archive-legacy`:
 that separate maintenance command can remove the original cold snapshot.
+It stages the pair privately and checks the source and sidecars before and
+after publication. If it fails, investigate first. Never delete an existing
+archive, manifest or SQLite sidecar just to force a retry.
 
 ### Restore Drill and Recovery
 
@@ -490,8 +493,12 @@ needs a writable private directory for its temporary restore:
 )
 ```
 
-Verification does not install a database. Stop on any error or missing
-manifest. For an approved cutover follow [Runbook C: Database Recovery](INCIDENT_RESPONSE.md#runbook-c-database-recovery).
+The `verify` command removes its temporary database. To retain a verified
+copy, use `restore ARCHIVE NEW_DIRECTORY` as shown in
+[Runbook C: Database Recovery](INCIDENT_RESPONSE.md#runbook-c-database-recovery).
+Both commands check the same archive and database hashes, size, integrity,
+schema and row counts. Neither switches the live database. Stop on any
+error or missing manifest. Treat a staged copy as private production data.
 Never restore a database for a code-only rollback. These local gzip archives
 are not encrypted or offsite; they cannot protect against loss of the VPS disk.
 

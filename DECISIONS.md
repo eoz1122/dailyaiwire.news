@@ -1,6 +1,16 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-14T02:36:06+01:00 - Separate verified restore staging from database cutover
+
+Keep verification temporary by default. The explicit restore command uses
+the same checks and retains only a verified file in a new private directory.
+It never overwrites a database or controls services. Legacy archival stages
+privately, checks for source and sidecar changes before removal, and cleans
+up only its own links on recoverable publication failures. Older archive
+pairs need no migration. Reverting the change removes the staging command;
+use verification only until a reviewed staging procedure is available.
+
 ## 2026-12-14T01:08:05+01:00 - Keep public Signal editions safe after withdrawals
 
 Count distinct published stories on the homepage, in the archive and on the

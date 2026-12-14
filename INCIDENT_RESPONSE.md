@@ -183,8 +183,9 @@ the daily retention directory. Check free space for staging and verification:
 
 **Choose and verify before cutover.** Select an exact known-good archive and
 its companion `.db.gz.json` manifest from trusted storage. Do not assume the
-newest backup predates the incident. Record its timestamp and the window of edits, signups and deliveries
-that would be rolled back. The incident commander must accept that loss or
+newest backup predates the incident. Record its timestamp and the window
+of edits, signups and deliveries that would be rolled back. The incident
+commander must accept that loss or
 choose another recovery point. Run the following with `ARCHIVE` set to the
 absolute path of the chosen archive. Verification decompresses privately and
 checks archive and database hashes, integrity, schema and table counts. It
@@ -198,6 +199,30 @@ does not replace the active database. Stop on any error or missing manifest.
 )
 ```
 
+**Stage a verified restore.** The previous `verify` command discards its
+temporary database. To produce a usable copy, run the following as `dailyai`
+with the same trusted `ARCHIVE`. Use a private parent on the same filesystem
+as the application database, outside the web root and daily retention path.
+Check available space and keep outbound traffic disabled during a drill.
+
+```bash
+(
+  set -eu
+  umask 077
+  cd /home/dailyai/dailyaiwire.news
+  stage=$(mktemp -d /home/dailyai/backups/restore.XXXXXXXX)
+  /usr/bin/python3 scripts/database_backups.py restore "${ARCHIVE:?select a verified recovery point}" "$stage/verified"
+)
+```
+
+Only proceed on exit zero. Record the absolute `restored` path and
+`database_sha256` from the JSON report. The command repeats verification
+and retains `verified/news.db` (0600) inside a new directory (0700).
+Existing destinations and symlink paths are rejected. It does not stop
+services, change the live database or start any jobs. On failure, stop and
+investigate; do not install partial output. For a drill, compare expected
+records offline, then securely dispose of the private drill copy. Stop here.
+
 **Approved database cutover only.** Rehearse these steps on an isolated copy
 with outbound traffic disabled. A code or configuration rollback does not
 require restoring the database.
@@ -210,12 +235,12 @@ require restoring the database.
    If a writer or external send cannot be accounted for, do not cut over.
 2. Preserve the stopped database and all existing WAL/SHM/journal sidecars
    together in a private rollback directory, with ownership and permissions.
-   Leave this set untouched. Decompress the verified archive in private
-   staging, compare its SHA-256 to the manifest's `database_sha256` and run
-   `PRAGMA integrity_check` there (expect exactly `ok`). Stage on the same
-   filesystem for atomic installation. Install only the verified restored
-   main file, owned by the application account with mode 0600, **without**
-   sidecars from the previous generation.
+   Leave this set untouched. Recheck the staged file against the trusted
+   manifest's `database_sha256`, its owner, mode and filesystem. Confirm
+   neither the staged nor active path has leftover sidecars and the old
+   main file has been moved out of the way. Only then atomically rename
+   the verified file into place on the same filesystem as `news.db`,
+   owned by the application account with mode 0600.
 3. Start only the web service behind the write block; check origin `/health`
    and a known public article. Compare restored state to the chosen recovery
    point. If checks fail, stop web, set aside the entire failed generation
