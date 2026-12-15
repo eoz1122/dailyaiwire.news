@@ -444,9 +444,10 @@ def index():
         conn.execute("ALTER TABLE articles ADD COLUMN compass_score REAL DEFAULT 0.7")
         conn.commit()
 
-    cats = conn.execute('''
+    published_condition = "is_published = 1 AND julianday(published_at) <= julianday('now')"
+    cats = conn.execute(f'''
         SELECT category, COUNT(*) as cnt FROM articles
-        WHERE category IS NOT NULL AND is_published = 1
+        WHERE category IS NOT NULL AND {published_condition}
         GROUP BY category HAVING cnt > 0
         LIMIT 12
     ''').fetchall()
@@ -475,11 +476,9 @@ def index():
         if semantic_results:
             search_mode = 'semantic'
             ranked_ids = [r['id'] for r in semantic_results]
-            score_lookup = {r['id']: r['score'] for r in semantic_results}
-
             placeholders = ','.join('?' * len(ranked_ids))
             rows = conn.execute(
-                f'SELECT * FROM articles WHERE id IN ({placeholders}) AND is_published = 1',
+                f'SELECT * FROM articles WHERE id IN ({placeholders}) AND {published_condition}',
                 ranked_ids
             ).fetchall()
 
@@ -491,8 +490,14 @@ def index():
             search_mode = 'keyword'
             query = f"%{q}%"
             offset = (page - 1) * ITEMS_PER_PAGE
-            total_arts = conn.execute('SELECT COUNT(*) FROM articles WHERE (title LIKE ? OR gist LIKE ? OR deep_analysis LIKE ?) AND is_published = 1', (query, query, query)).fetchone()[0]
-            grid = conn.execute('SELECT * FROM articles WHERE (title LIKE ? OR gist LIKE ? OR deep_analysis LIKE ?) AND is_published = 1 ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?', (query, query, query, ITEMS_PER_PAGE, offset)).fetchall()
+            query_base = (f"FROM articles WHERE {published_condition} "
+                          "AND (title LIKE ? OR gist LIKE ? OR deep_analysis LIKE ?)")
+            params = (query, query, query)
+            total_arts = conn.execute(f"SELECT COUNT(*) {query_base}", params).fetchone()[0]
+            grid = conn.execute(
+                f"SELECT * {query_base} ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?",
+                params + (ITEMS_PER_PAGE, offset),
+            ).fetchall()
             carousel = []
     elif cat_arg:
         if cat_arg == 'Editorial':
@@ -504,17 +509,14 @@ def index():
             carousel = []
         else:
             offset = (page - 1) * ITEMS_PER_PAGE
-            query_base = 'FROM articles WHERE category = ? AND is_published = 1 AND replace(published_at, "T", " ") <= datetime("now")'
+            query_base = f'FROM articles WHERE category = ? AND {published_condition}'
             query_params = (cat_arg,)
 
-            offset = (page - 1) * ITEMS_PER_PAGE
             total_arts_count = conn.execute(f'SELECT COUNT(*) {query_base}', query_params).fetchone()[0]
             total_arts = total_arts_count
             grid = conn.execute(f'SELECT * {query_base} ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?', query_params + (ITEMS_PER_PAGE, offset)).fetchall()
             carousel = []
     else:
-        published_condition = 'is_published = 1 AND replace(published_at, "T", " ") <= datetime("now")'
-
         # Fetch editorials to merge into the feed
         editorials = _fetch_editorials()
         homepage_grid_editorials = editorials[1:3]
@@ -527,10 +529,10 @@ def index():
             # --- Carousel: Pinned-first hybrid logic ---
             # 1. Manually pinned articles (not expired)
             try:
-                pinned = conn.execute('''
+                pinned = conn.execute(f'''
                     SELECT a.* FROM carousel_slots cs
                     JOIN articles a ON cs.article_id = a.id
-                    WHERE a.is_published = 1
+                    WHERE {published_condition}
                       AND (cs.expires_at IS NULL OR cs.expires_at > datetime('now'))
                     ORDER BY cs.position ASC
                 ''').fetchall()
@@ -605,13 +607,13 @@ def index():
             grid = grid[:HOMEPAGE_GRID_CARD_SLOTS]
 
             total_arts_count = conn.execute(f'SELECT COUNT(*) FROM articles WHERE {published_condition}').fetchone()[0]
-            total_arts = max(0, total_arts_count - len(carousel))
+            total_arts = max(0, total_arts_count - len(all_carousel_ids))
         else:
             db_offset = 10 + homepage_grid_article_slots + ((page - 2) * ITEMS_PER_PAGE)
             grid = conn.execute(
-                '''
+                f'''
                 SELECT * FROM articles
-                WHERE is_published = 1
+                WHERE {published_condition}
                 ORDER BY DATE(published_at) DESC,
                          (importance_score * COALESCE(compass_score, 0.7)) DESC, id DESC
                 LIMIT ? OFFSET ?
@@ -619,7 +621,7 @@ def index():
                 (ITEMS_PER_PAGE, db_offset),
             ).fetchall()
             carousel = []
-            total_arts_count = conn.execute('SELECT COUNT(*) FROM articles WHERE is_published = 1').fetchone()[0]
+            total_arts_count = conn.execute(f'SELECT COUNT(*) FROM articles WHERE {published_condition}').fetchone()[0]
             total_arts = max(0, total_arts_count - 10)
 
     # Phase 4: Trend Intelligence

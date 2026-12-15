@@ -1,6 +1,24 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-15T01:01:13+01:00 - Publish links and run checks only after release
+
+Use the article detail page's UTC release rule for search, categories,
+carousel pins, feed pages and their counts. Convert source times to UTC
+before applying the drip-feed delay. Leave daily promotion limits unchanged.
+
+Commit each future article's ID in pending_publication_checks alongside
+the article. The existing fetcher checks up to five due IDs after a cycle
+and on idle ticks. Recheck release time and publication status before
+claiming each ID. Discard deleted or withdrawn entries. Keep the existing
+notification policy and run QA outside the write transaction.
+
+Pending checks survive restarts. A claimed check is best-effort: a crash
+after claim can lose that check rather than replaying an external request.
+No historical articles are enqueued. Roll back web and fetcher together
+with explicit fetcher restart approval. Leave the additive table intact;
+older code ignores it and will not drain pending checks.
+
 ## 2026-12-15T00:49:46+01:00 - Isolate invalid sources and guard Reader Picks releases
 
 Reject a malformed source as an individual quality blocker rather than

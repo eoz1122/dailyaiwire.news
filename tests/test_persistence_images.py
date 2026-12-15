@@ -1,5 +1,6 @@
 import sqlite3
 import sys
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -192,6 +193,81 @@ def test_save_to_db_commits_article_before_indexing_side_effects(monkeypatch):
     persistence.save_to_db([_processed_article(slug)], [_original_article(slug)])
 
     assert observed["visible_during_indexing"] is True
+
+
+def test_scheduled_checks_survive_restart_and_run_only_after_release(monkeypatch, tmp_path, _patch_db):
+    import fetcher
+    import fetcher.db_init as schema
+    import fetcher.persistence as persistence
+
+    path = str(tmp_path / "scheduled.db")
+    with closing(sqlite3.connect(_patch_db)) as source, closing(sqlite3.connect(path)) as conn:
+        source.backup(conn)
+    monkeypatch.setattr(persistence, "DB_PATH", path)
+    monkeypatch.setattr(schema, "DB_PATH", path)
+    schema.init_db()
+    monkeypatch.setitem(sys.modules, "embedding_service", SimpleNamespace(
+        score_ad_likelihood=lambda *args: 0.0, find_duplicates=lambda *args: None,
+        score_article=lambda *args: (0.8, []), index_article=lambda **kwargs: None,
+    ))
+    monkeypatch.setattr(persistence, "_generate_branded_article_image", lambda *args: None)
+    monkeypatch.setattr(persistence, "_find_recent_story_duplicate", lambda *args: None)
+    checks, notifications = [], []
+    monkeypatch.setattr(persistence, "notify_google_index", notifications.append)
+    monkeypatch.setattr(persistence, "run_post_publication_audit", checks.append)
+    slugs = ["agent-benchmarks-" + suffix for suffix in
+             ("live", "later", "withdrawn", "deleted", "rescheduled")]
+    stories = [dict(_processed_article(slug), batch_id=i) for i, slug in enumerate(slugs)]
+    originals = [_original_article(slug) for slug in slugs]
+    originals[-1].update(source="Other source", published="2099-01-01T01:00:00+02:00")
+    saved = persistence.save_to_db(stories, originals)
+    assert saved.articles_saved == 5
+    urls = [f"https://dailyaiwire.news/article/{slug}" for slug in slugs]
+    assert checks == notifications == urls[:1]
+    schema.init_db()
+    persistence.run_due_publication_checks()
+    assert checks == notifications == urls[:1]
+
+    with closing(sqlite3.connect(path)) as conn:
+        release = conn.execute("SELECT published_at FROM articles WHERE slug=?", (slugs[-1],)).fetchone()
+        assert release[0] == "2098-12-31T23:00:00+00:00"
+        conn.execute("UPDATE articles SET is_published=0 WHERE slug=?", (slugs[2],))
+        conn.execute("DELETE FROM articles WHERE slug=?", (slugs[3],))
+        conn.execute("UPDATE articles SET published_at='2025-01-01' WHERE slug IN (?, ?, ?)",
+                     (slugs[1], slugs[2], slugs[-1]))
+        conn.commit()
+
+    def reschedule_during_check(url):
+        checks.append(url)
+        if url == urls[1]:
+            with closing(sqlite3.connect(path, timeout=0)) as conn:
+                conn.execute("UPDATE articles SET published_at='2099-02-01' WHERE slug=?", (slugs[-1],))
+                conn.commit()
+
+    monkeypatch.setattr(persistence, "run_post_publication_audit", reschedule_during_check)
+    # A quiet minute between fetches must still drain due work.
+    ticks = iter([10000, 10001, 10060])
+    monkeypatch.setattr(fetcher, "main", lambda: None)
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= 2:
+            raise KeyboardInterrupt
+
+    clock = SimpleNamespace(time=lambda: next(ticks), sleep=sleep, strftime=lambda fmt: "00:00:00")
+    monkeypatch.setattr(fetcher, "time", clock)
+    fetcher.main_loop()
+    assert checks == notifications == urls[:2]
+    persistence.run_due_publication_checks()
+    assert checks == notifications == urls[:2]
+
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pending_publication_checks").fetchone()[0] == 1
+        conn.execute("UPDATE articles SET published_at='2025-01-01' WHERE slug=?", (slugs[-1],))
+        conn.commit()
+    persistence.run_due_publication_checks()
+    assert checks == notifications == [urls[0], urls[1], urls[-1]]
 
 
 def test_save_to_db_blocks_recent_cross_source_story_duplicate(monkeypatch):

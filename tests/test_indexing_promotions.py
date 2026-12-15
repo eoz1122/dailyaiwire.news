@@ -240,6 +240,7 @@ def test_fetch_cycle_picks_after_dedup_and_rechecks_when_idle(monkeypatch):
     monkeypatch.setattr(fetcher, "process_batch", lambda batch: batch)
     monkeypatch.setattr(fetcher, "remove_duplicates", lambda **kw: events.append("dedup"))
     monkeypatch.setattr(fetcher, "promote_next_article", lambda: events.append("pick"))
+    monkeypatch.setattr(fetcher, "run_due_publication_checks", lambda: events.append("checks"))
     monkeypatch.setattr(fetcher, "time", SimpleNamespace(sleep=lambda seconds: None))
     monkeypatch.setenv("FETCHER_MAX_ANALYZED_ARTICLES_PER_DAY", "0")
     monkeypatch.setenv("FETCHER_MAX_ARTICLES", "16")
@@ -253,7 +254,7 @@ def test_fetch_cycle_picks_after_dedup_and_rechecks_when_idle(monkeypatch):
     monkeypatch.setattr(fetcher, "save_to_db", save)
     fetcher.main()
     fetcher.main()
-    assert events == ["save", "dedup", "pick", "audio", "pick"]
+    assert events == ["save", "dedup", "pick", "checks", "audio", "pick", "checks"]
 
 
 def test_article_robots_and_sitemap_are_controlled_by_promotion(client, _patch_db):

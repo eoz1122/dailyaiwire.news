@@ -36,7 +36,7 @@ sys.stderr.reconfigure(line_buffering=True)
 from fetcher.db_init import init_db, update_last_scan_timestamp
 from fetcher.sources import fetch_all_sources
 from fetcher.ai_processor import process_batch
-from fetcher.persistence import save_to_db, process_social_queue
+from fetcher.persistence import save_to_db, process_social_queue, run_due_publication_checks
 from remove_duplicates import remove_duplicates
 from social_distributor import SocialDistributor
 from db import get_db_connection
@@ -97,6 +97,7 @@ def main():
     except Exception as exc:
         logger.error("Google recovery promotion failed without blocking fetch: %s", exc)
 
+    run_due_publication_checks()
     if articles_saved > 0:
         logger.info("Generating audio for %d deduplicated articles...", articles_saved)
         from generate_missing_audio import generate_audio_for_recent_articles
@@ -214,6 +215,8 @@ def main_loop():
                 logger.info("⏰ Starting scheduled fetch cycle at %s", time.strftime('%H:%M:%S'))
                 main()
                 last_fetch_time = time.time()
+            else:
+                run_due_publication_checks()
 
             # Social posting is now handled exclusively by tweet_scheduler.py
             # process_social_queue()
