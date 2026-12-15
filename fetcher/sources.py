@@ -26,6 +26,7 @@ from services.story_dedup import canonical_research_paper_id, likely_same_story
 from db import DB_PATH
 from fetcher.db_init import get_last_scan_timestamp, get_recent_published_titles, log_processing_attempt
 from fetcher.spam import is_spam, is_ignored_source
+from fetcher.source_dates import parse_source_published_at
 from services.ai_gateway import AIGateway
 
 logger = logging.getLogger('fetcher.sources')
@@ -623,25 +624,11 @@ def _is_research_aggregator(article: Dict) -> bool:
     return any(term in source for term in _RESEARCH_AGGREGATOR_SOURCE_TERMS)
 
 
-def _parse_source_published_at(value) -> datetime | None:
-    """Normalize source times to naive UTC, the same convention as the scan watermark."""
-    try:
-        if isinstance(value, str):
-            value = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        if not isinstance(value, datetime):
-            return None
-        if value.tzinfo is not None:
-            value = value.astimezone(timezone.utc).replace(tzinfo=None)
-        return value
-    except (ValueError, OverflowError):
-        return None
-
-
 def _filter_source_freshness(articles: List[Dict], *, now: datetime | None = None) -> List[Dict]:
     """Apply source age limits before the headline cap or any AI selection."""
     current_time = now or datetime.now(timezone.utc)
-    if current_time.tzinfo is not None:
-        current_time = current_time.astimezone(timezone.utc).replace(tzinfo=None)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
     limits = {
         "stale_news": timedelta(hours=FETCHER_NEWS_MAX_SOURCE_AGE_HOURS),
         "stale_research": timedelta(days=FETCHER_RESEARCH_MAX_SOURCE_AGE_DAYS),
@@ -650,7 +637,7 @@ def _filter_source_freshness(articles: List[Dict], *, now: datetime | None = Non
     rejected = dict.fromkeys(["missing_date", "future_date", *limits], 0)
     kept = []
     for article in articles:
-        published_at = _parse_source_published_at(article.get("published"))
+        published_at = parse_source_published_at(article.get("published"))
         if published_at is None:
             rejected["missing_date"] += 1
             continue

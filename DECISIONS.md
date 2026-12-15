@@ -1,6 +1,21 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-15T23:18:17+01:00 - R8 separate source and release timestamps
+
+Restore the saved PR #28 fetcher storage contract. Store the mapped feed
+item's date in articles.source_published_at as UTC ISO 8601 to the second.
+Freshness and storage share one parser. If a date is unavailable or invalid,
+leave it NULL rather than copying the scan or release time. Freshness still
+rejects undated candidates before selection.
+
+Only published_at controls release, including the per-source delay and
+deferred publication checks. Fetcher initialization adds the nullable
+column when missing, without backfilling history or replacing known dates.
+
+Local rollback: revert this commit as a unit to aae93cc. Keep the nullable
+column and its values; the previous fetcher omits it from inserts.
+
 ## 2026-12-15T21:17:41+01:00 - R8 source dates and freshness
 
 Restore the collection rules from the saved production source (b0c130fedf)

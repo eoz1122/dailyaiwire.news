@@ -1,6 +1,7 @@
 import sqlite3
 import sys
 from contextlib import closing
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -195,6 +196,59 @@ def test_save_to_db_commits_article_before_indexing_side_effects(monkeypatch):
     assert observed["visible_during_indexing"] is True
 
 
+def test_source_date_migration_preserves_existing_rows_on_restart(monkeypatch, tmp_path):
+    import fetcher.db_init as schema
+
+    path = str(tmp_path / "legacy.db")
+    monkeypatch.setattr(schema, "DB_PATH", path)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE articles(id INTEGER PRIMARY KEY, source_url TEXT, published_at TIMESTAMP)")
+        conn.execute("INSERT INTO articles VALUES (1, 'https://example.invalid/old', '2026-04-04')")
+        conn.commit()
+        schema.init_db()
+        assert conn.execute("SELECT published_at, source_published_at FROM articles").fetchone() == (
+            "2026-04-04", None)
+        conn.execute("UPDATE articles SET source_published_at='2026-04-02T03:04:05+00:00'")
+        conn.commit()
+        schema.init_db()
+        assert conn.execute("SELECT published_at, source_published_at FROM articles").fetchall() == [
+            ("2026-04-04", "2026-04-02T03:04:05+00:00")]
+
+
+def test_source_dates_are_independent_of_batch_order_and_release_offsets(monkeypatch, tmp_path):
+    import fetcher.db_init as schema
+    import fetcher.persistence as persistence
+
+    path = str(tmp_path / "dates.db")
+    monkeypatch.setattr(schema, "DB_PATH", path)
+    monkeypatch.setattr(persistence, "DB_PATH", path)
+    schema.init_db()
+    monkeypatch.setitem(sys.modules, "embedding_service", SimpleNamespace(
+        score_ad_likelihood=lambda *args: 0.0, find_duplicates=lambda *args: None,
+        score_article=lambda *args: (0.8, []), index_article=lambda **kwargs: None,
+    ))
+    monkeypatch.setattr(persistence, "_generate_branded_article_image", lambda *args: None)
+    monkeypatch.setattr(persistence, "_find_recent_story_duplicate", lambda *args: None)
+    monkeypatch.setattr(persistence, "_check_publication", lambda slug: None)
+    dates = ["2099-01-02T01:00:00.123+02:00", "2099-01-01T22:00:00Z",
+             datetime(2026, 4, 1, 8, 15), None, "invalid", "0001-01-01T00:00:00+01:00"]
+    originals = [dict(_original_article(f"date-{i}"), published=value)
+                 for i, value in enumerate(dates)]
+    stories = [dict(_processed_article(f"date-{i}"), batch_id=i) for i in [1, 0, 2, 3, 4, 5]]
+    saved = persistence.save_to_db(stories, originals)
+    assert saved.articles_saved == len(dates)
+    with closing(sqlite3.connect(path)) as conn:
+        rows = conn.execute(
+            "SELECT slug, source_published_at, published_at FROM articles ORDER BY id"
+        ).fetchall()
+    assert rows[:2] == [
+        ("date-1", "2099-01-01T22:00:00+00:00", "2099-01-01T22:00:00+00:00"),
+        ("date-0", "2099-01-01T23:00:00+00:00", "2099-01-02T01:30:00+00:00"),
+    ]
+    assert [row[1] for row in rows[2:]] == ["2026-04-01T08:15:00+00:00", None, None, None]
+    assert all(row[2] for row in rows)
+
+
 def test_scheduled_checks_survive_restart_and_run_only_after_release(monkeypatch, tmp_path, _patch_db):
     import fetcher
     import fetcher.db_init as schema
@@ -268,6 +322,10 @@ def test_scheduled_checks_survive_restart_and_run_only_after_release(monkeypatch
         conn.commit()
     persistence.run_due_publication_checks()
     assert checks == notifications == [urls[0], urls[1], urls[-1]]
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute(
+            "SELECT published_at, source_published_at FROM articles WHERE slug=?", (slugs[-1],)
+        ).fetchone() == ("2025-01-01", "2098-12-31T23:00:00+00:00")
 
 
 def test_save_to_db_blocks_recent_cross_source_story_duplicate(monkeypatch):

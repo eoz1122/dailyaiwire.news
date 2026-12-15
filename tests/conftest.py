@@ -45,6 +45,7 @@ def _patch_db(tmp_path_factory):
             source_url TEXT UNIQUE,
             full_json TEXT,
             published_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            source_published_at TIMESTAMP,
             audio_male TEXT,
             audio_female TEXT,
             narration_script TEXT,
