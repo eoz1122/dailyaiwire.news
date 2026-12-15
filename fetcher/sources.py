@@ -10,13 +10,14 @@ import re
 import html
 import feedparser
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Dict, Tuple
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from huggingface_hub import HfApi
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
@@ -40,7 +41,6 @@ GITHUB_MIN_STARS = int(os.getenv("GITHUB_MIN_STARS", "10"))
 GITHUB_CACHE_HOURS = int(os.getenv("GITHUB_CACHE_HOURS", "24"))
 GITHUB_API_TIMEOUT_SECONDS = int(os.getenv("GITHUB_API_TIMEOUT_SECONDS", "8"))
 HF_PAPERS_LIMIT = int(os.getenv("HF_PAPERS_LIMIT", "4"))
-HF_PAPERS_URL = os.getenv("HF_PAPERS_URL", "https://huggingface.co/papers")
 META_BLOG_LIMIT = int(os.getenv("META_BLOG_LIMIT", "5"))
 META_BLOG_URL = os.getenv("META_BLOG_URL", "https://ai.meta.com/blog/")
 META_BLOG_RECENCY_DAYS = int(os.getenv("META_BLOG_RECENCY_DAYS", "7"))
@@ -48,6 +48,9 @@ HEADLINE_FILTER_RECENT_TITLES_LIMIT = int(os.getenv("HEADLINE_FILTER_RECENT_TITL
 HEADLINE_FILTER_MAX_RESEARCH_SHARE = float(
     os.getenv("HEADLINE_FILTER_MAX_RESEARCH_SHARE", "0.4")
 )
+FETCHER_NEWS_MAX_SOURCE_AGE_HOURS = int(os.getenv("FETCHER_NEWS_MAX_SOURCE_AGE_HOURS", "72"))
+FETCHER_RESEARCH_MAX_SOURCE_AGE_DAYS = int(os.getenv("FETCHER_RESEARCH_MAX_SOURCE_AGE_DAYS", "7"))
+FETCHER_OFFICIAL_MAX_SOURCE_AGE_DAYS = int(os.getenv("FETCHER_OFFICIAL_MAX_SOURCE_AGE_DAYS", "14"))
 
 _GITHUB_RESERVED_PATHS = {
     "about", "blog", "collections", "contact", "events", "explore", "features",
@@ -83,6 +86,11 @@ _RESEARCH_AGGREGATOR_SOURCE_TERMS = (
     "hugging face papers",
     "papers with code",
 )
+_OFFICIAL_TECHNICAL_SOURCES = {
+    "anthropic", "bair blog", "cambridge university ai", "deepmind", "google",
+    "google deepmind", "meta ai", "meta ai (fair)", "microsoft research",
+    "nvidia dev", "openai",
+}
 
 # Known feed repairs for sources that changed endpoint format.
 _SOURCE_FEED_REPAIRS = {
@@ -268,7 +276,7 @@ def _extract_huggingface_papers_from_html(html: str, max_items: int = HF_PAPERS_
                 "title": title,
                 "source": "Hugging Face Papers",
                 "link": canonical,
-                "published": datetime.utcnow().isoformat(),
+                "published": "",
             }
         )
         if len(items) >= max_items:
@@ -278,16 +286,31 @@ def _extract_huggingface_papers_from_html(html: str, max_items: int = HF_PAPERS_
 
 
 def _fetch_huggingface_papers() -> List[Dict]:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; DailyAIWireBot/1.0; +https://dailyaiwire.news)"
-    }
     try:
-        resp = requests.get(HF_PAPERS_URL, headers=headers, timeout=12)
-        resp.raise_for_status()
+        # The public API performs the request during iteration.
+        papers = list(HfApi().list_daily_papers(sort="trending", limit=HF_PAPERS_LIMIT, token=False))
     except Exception as exc:
-        logger.warning("Hugging Face papers fetch failed: %s", exc)
+        logger.warning("Hugging Face papers fetch failed (%s)", type(exc).__name__)
         return []
-    return _extract_huggingface_papers_from_html(resp.text, max_items=HF_PAPERS_LIMIT)
+
+    items = []
+    for paper in papers:
+        paper_id = str(getattr(paper, "id", "") or "").strip()
+        title = str(getattr(paper, "title", "") or "").strip()
+        published_at = getattr(paper, "published_at", None)
+        if not title or not _HF_PAPER_PATH_RE.fullmatch(f"/papers/{paper_id}") or not isinstance(published_at, datetime):
+            continue
+        item = {
+            "title": title,
+            "source": "Hugging Face Papers",
+            "link": f"https://huggingface.co/papers/{paper_id}",
+            "published": published_at.isoformat(),
+        }
+        summary = str(getattr(paper, "summary", "") or "").strip()
+        if summary:
+            item["rss_summary"] = summary
+        items.append(item)
+    return items
 
 
 def _extract_meta_blog_posts_from_html(
@@ -532,6 +555,17 @@ def _fetch_feed_response(url: str, headers: Dict[str, str], source_name: str):
     raise last_err  # pragma: no cover
 
 
+def _entry_published_at(entry) -> datetime | None:
+    """feedparser provides UTC tuples. Prefer the original publication over an update."""
+    stamp = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
+    if not stamp:
+        return None
+    try:
+        return datetime(*stamp[:6]) if len(stamp) >= 6 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _build_google_news_context(entry, title: str, source_name: str) -> str:
     summary_html = getattr(entry, "summary", "") or ""
     text = BeautifulSoup(summary_html, "html.parser").get_text(" ", strip=True)
@@ -587,6 +621,60 @@ def _headline_signal_score(article: Dict) -> int:
 def _is_research_aggregator(article: Dict) -> bool:
     source = (article.get("source") or "").lower()
     return any(term in source for term in _RESEARCH_AGGREGATOR_SOURCE_TERMS)
+
+
+def _parse_source_published_at(value) -> datetime | None:
+    """Normalize source times to naive UTC, the same convention as the scan watermark."""
+    try:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if not isinstance(value, datetime):
+            return None
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+    except (ValueError, OverflowError):
+        return None
+
+
+def _filter_source_freshness(articles: List[Dict], *, now: datetime | None = None) -> List[Dict]:
+    """Apply source age limits before the headline cap or any AI selection."""
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is not None:
+        current_time = current_time.astimezone(timezone.utc).replace(tzinfo=None)
+    limits = {
+        "stale_news": timedelta(hours=FETCHER_NEWS_MAX_SOURCE_AGE_HOURS),
+        "stale_research": timedelta(days=FETCHER_RESEARCH_MAX_SOURCE_AGE_DAYS),
+        "stale_official": timedelta(days=FETCHER_OFFICIAL_MAX_SOURCE_AGE_DAYS),
+    }
+    rejected = dict.fromkeys(["missing_date", "future_date", *limits], 0)
+    kept = []
+    for article in articles:
+        published_at = _parse_source_published_at(article.get("published"))
+        if published_at is None:
+            rejected["missing_date"] += 1
+            continue
+        if published_at > current_time:
+            rejected["future_date"] += 1
+            continue
+        if _is_research_aggregator(article):
+            tier = "stale_research"
+        elif (article.get("source") or "").strip().lower() in _OFFICIAL_TECHNICAL_SOURCES:
+            tier = "stale_official"
+        else:
+            tier = "stale_news"
+        if current_time - published_at > limits[tier]:
+            rejected[tier] += 1
+            continue
+        kept.append(article)
+
+    if len(kept) != len(articles):
+        logger.info(
+            "Source freshness blocked %d/%d candidates: %s",
+            len(articles) - len(kept), len(articles),
+            ", ".join(f"{key}={count}" for key, count in rejected.items() if count),
+        )
+    return kept
 
 
 def _diversify_candidate_pool(
@@ -855,15 +943,8 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
                 if is_spam(entry.title):
                     continue
 
-                # Check normalized date
-                pub_date_struct = getattr(entry, 'published_parsed', None)
-                if pub_date_struct:
-                    dt_published = datetime(*pub_date_struct[:6])
-                else:
-                    dt_published = datetime.utcnow()
-
-                # STATEFUL CHECK: Must be newer than last scan
-                if dt_published <= last_scan:
+                dt_published = _entry_published_at(entry)
+                if dt_published is None or dt_published <= last_scan:
                     skipped_count += 1
                     continue
 
@@ -950,7 +1031,7 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
                     added_count += 1
 
             source_health["added"] += added_count
-            logger.info("   ↳ %d entries found. %d new, %d skipped (old).", len(entries), added_count, skipped_count)
+            logger.info("Feed entries: %d found, %d new, %d old or undated.", len(entries), added_count, skipped_count)
 
         except Exception as e:
             logger.error("Error fetching %s: %s", source_name, e)
@@ -1005,8 +1086,9 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
     quality_conn.close()
 
     if metrics is not None:
-        # This branch applies scan-time checks during collection, not a second freshness filter.
         metrics.raw_candidates = len(all_articles)
+    all_articles = _filter_source_freshness(all_articles)
+    if metrics is not None:
         metrics.fresh_candidates = len(all_articles)
 
     if not all_articles:

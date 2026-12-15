@@ -1,6 +1,25 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-15T21:17:41+01:00 - R8 source dates and freshness
+
+Restore the collection rules from the saved production source (b0c130fedf)
+before the 100-headline cap. The RSS watermark still applies first. Prefer
+published_parsed, fall back to updated_parsed when absent and skip undated or
+invalid entries instead of inventing a scan-time publication date. Use the
+pinned Hugging Face client's public daily papers metadata without credentials;
+handle failures during iteration without discarding other sources.
+
+Compare in UTC and reject future or unknown dates. Accept the exact age
+boundary: news 72 hours, research aggregators 7 days, designated technical
+sources 14 days by default. Keep existing source-specific prefilters. Raw
+and fresh metrics now bracket this filter. No change to scheduling, indexing,
+the database schema or stored articles. Persisting a separate source timestamp
+is outside this collection change.
+
+Local rollback: revert this commit to restore 3f9de85 and its collection
+behavior. No database rollback is needed.
+
 ## 2026-12-15T21:03:33+01:00 - R8 ingestion cycle metrics
 
 Reconcile the metrics boundary from the saved PR #28 fetcher and PR #25

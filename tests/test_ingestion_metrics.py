@@ -2,7 +2,7 @@
 import sqlite3
 import sys
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -29,8 +29,10 @@ def cycle(monkeypatch, tmp_path):
         """)
         monkeypatch.setattr(sources, "get_last_scan_timestamp", lambda: datetime(2026, 1, 1))
         monkeypatch.setattr(sources, "get_recent_published_titles", lambda hours: [])
+        published = datetime.now(timezone.utc).isoformat()
         monkeypatch.setattr(sources, "_fetch_huggingface_papers", lambda: [
             {"title": f"Synthetic paper {i}", "link": f"https://example.invalid/{i}",
+             "source": "Hugging Face Papers", "published": published,
              "pre_extracted_content": "tiny" if i == 0 else "Synthetic document. " * 10}
             for i in range(8)
         ])
@@ -76,6 +78,57 @@ def test_real_stages_accumulate_once_and_empty_cycle_resets(cycle, monkeypatch):
         ("COMPLETED", 8, 8, 7, 6, 4, 3, 2, 2, 1),
         ("COMPLETED", 0, 0, 0, 0, 0, 0, 0, 0, 0),
     ]
+
+
+def test_feed_dates_obey_scan_and_freshness(cycle, monkeypatch):
+    cycle.execute("UPDATE sources SET name = 'Synthetic news'")
+    cycle.commit()
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    last_scan = now - timedelta(days=5)
+    recent = now - timedelta(hours=1)
+    stale = now - timedelta(days=4)
+    entries = [
+        SimpleNamespace(title="Undated report", link="https://example.invalid/missing"),
+        SimpleNamespace(title="Malformed", published_parsed=(2026, 13, 1, 0, 0, 0)),
+        SimpleNamespace(title="Already scanned", published_parsed=last_scan.timetuple()),
+        SimpleNamespace(title="Original date wins", link="https://example.invalid/original",
+                        published_parsed=stale.timetuple(), updated_parsed=recent.timetuple()),
+        SimpleNamespace(title="Future", link="https://example.invalid/future",
+                        published_parsed=(now + timedelta(days=1)).timetuple()),
+        SimpleNamespace(title="Update only", link="https://example.invalid/update",
+                        updated_parsed=recent.timetuple()),
+    ]
+    response = SimpleNamespace(headers={"content-type": "application/rss+xml"}, content=b"")
+    monkeypatch.setattr(sources, "_fetch_feed_response", lambda *args: response)
+    monkeypatch.setattr(sources.feedparser, "parse", lambda data: SimpleNamespace(entries=entries))
+    monkeypatch.setattr(sources, "get_last_scan_timestamp", lambda: last_scan)
+    monkeypatch.setattr(sources, "time", SimpleNamespace(sleep=lambda seconds: None))
+    monkeypatch.setattr(sources, "_fetch_huggingface_papers", lambda: [])
+    metrics = fetcher.FetcherCycleMetrics()
+    result = sources.fetch_all_sources(metrics=metrics)
+    assert [(r["title"], r["published"]) for r in result] == [("Update only", recent.isoformat())]
+    assert (metrics.raw_candidates, metrics.fresh_candidates, metrics.headline_selected) == (3, 1, 1)
+
+
+def test_stale_papers_do_not_consume_cap_or_trigger_headline_filter(cycle, monkeypatch):
+    papers = [{"title": f"Synthetic paper {i}", "link": f"https://example.invalid/paper/{i}",
+               "source": "Hugging Face Papers", "published": "2000-01-01"} for i in range(100)]
+    monkeypatch.setattr(sources, "_fetch_huggingface_papers", lambda: papers)
+    seen = []
+    def capture_headlines(rows, recent):
+        seen.append(rows)
+        return []
+
+    monkeypatch.setattr(sources, "filter_high_signal_headlines", capture_headlines)
+    fetcher.main()
+    assert seen == []
+    row, = cycle.execute("SELECT raw_candidates, fresh_candidates, cap_selected FROM fetcher_cycle_metrics")
+    assert tuple(row) == (100, 0, 0)
+    fresh = {"title": "Latest paper", "link": "https://example.invalid/latest",
+             "source": "Hugging Face Papers", "published": datetime.now(timezone.utc).isoformat()}
+    papers.append(fresh)
+    sources.fetch_all_sources()
+    assert seen == [[fresh]]
 
 
 def test_triage_rejection_does_not_count_as_analysis(cycle, monkeypatch):

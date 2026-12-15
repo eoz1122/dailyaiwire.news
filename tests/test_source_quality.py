@@ -1,6 +1,8 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+
+import pytest
 
 from fetcher import sources as src
 from services.story_dedup import canonical_research_paper_id
@@ -92,6 +94,7 @@ def test_extract_huggingface_papers_from_html():
         "https://huggingface.co/papers/2502.07408",
     ]
     assert items[0]["source"] == "Hugging Face Papers"
+    assert not items[0]["published"]
     assert items[0]["title"].startswith("Elucidating the SNR-t Bias")
 
 
@@ -104,6 +107,64 @@ def test_extract_huggingface_papers_defaults_to_four_candidates():
     items = src._extract_huggingface_papers_from_html(html)
 
     assert len(items) == 4
+
+
+def test_papers_use_structured_dates_and_never_scrape_a_fallback(monkeypatch):
+    calls = []
+
+    class FakeApi:
+        def list_daily_papers(self, **kwargs):
+            calls.append(kwargs)
+            yield SimpleNamespace(id="2612.00001", title="Undated", published_at=None)
+            yield SimpleNamespace(id="2612.00002", title="Synthetic research",
+                                  published_at=datetime(2026, 12, 12, tzinfo=timezone.utc),
+                                  summary="Synthetic abstract")
+
+    monkeypatch.setattr(src, "HfApi", FakeApi, raising=False)
+    monkeypatch.setattr(src.requests, "get", lambda *a, **k: pytest.fail("unexpected HTML fetch"))
+    assert src._fetch_huggingface_papers() == [{
+        "title": "Synthetic research", "source": "Hugging Face Papers",
+        "link": "https://huggingface.co/papers/2612.00002",
+        "published": "2026-12-12T00:00:00+00:00", "rss_summary": "Synthetic abstract",
+    }]
+    assert calls == [{"sort": "trending", "limit": src.HF_PAPERS_LIMIT, "token": False}]
+
+
+def test_paper_iterator_failure_is_isolated(monkeypatch, caplog):
+    class OfflineApi:
+        def list_daily_papers(self, **kwargs):
+            yield SimpleNamespace(id="2612.00001", title="Undated", published_at=None)
+            raise TimeoutError("sensitive source details")
+
+    monkeypatch.setattr(src, "HfApi", OfflineApi, raising=False)
+    monkeypatch.setattr(src.requests, "get", lambda *a, **k: pytest.fail("unexpected HTML fetch"))
+    assert src._fetch_huggingface_papers() == []
+    assert "TimeoutError" in caplog.text
+    assert "sensitive source details" not in caplog.text
+
+
+@pytest.mark.parametrize(("source", "window"), [
+    ("News", timedelta(hours=72)),
+    ("ArXiv cs.AI", timedelta(days=7)),
+    ("Hugging Face Papers", timedelta(days=7)),
+    (" Microsoft Research ", timedelta(days=14)),
+    ("OpenAI News", timedelta(hours=72)),
+])
+def test_source_windows_include_exact_cutoff_only(source, window):
+    now = datetime.fromisoformat("2026-12-15T13:00:00+01:00")
+    cutoff = (now - window).astimezone(timezone.utc)
+    exact = {"source": source, "published": cutoff.isoformat()}
+    stale = {"source": source, "published": cutoff - timedelta(seconds=1)}
+    assert src._filter_source_freshness([stale, exact], now=now) == [exact]
+
+
+def test_source_dates_are_compared_in_utc_and_invalid_dates_are_rejected(monkeypatch):
+    monkeypatch.setattr(src, "FETCHER_NEWS_MAX_SOURCE_AGE_HOURS", 1)
+    now = datetime(2026, 12, 15, 12)
+    dates = [None, "", "invalid", "2026-12-15T10:59:59Z", "2026-12-15T13:00:01+01:00",
+             "0001-01-01T00:00:00+01:00", "2026-12-15T06:00:00-05:00", "2026-12-15T12:00:00Z"]
+    rows = [{"published": value} for value in dates]
+    assert src._filter_source_freshness(rows, now=now) == rows[-2:]
 
 
 def test_canonical_research_paper_id_matches_arxiv_and_hugging_face_versions():
