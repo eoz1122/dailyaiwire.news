@@ -1,6 +1,54 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-15T01:01:13+01:00 - Publish links and run checks only after release
+
+Use the article detail page's UTC release rule for search, categories,
+carousel pins, feed pages and their counts. Convert source times to UTC
+before applying the drip-feed delay. Leave daily promotion limits unchanged.
+
+Commit each future article's ID in pending_publication_checks alongside
+the article. The existing fetcher checks up to five due IDs after a cycle
+and on idle ticks. Recheck release time and publication status before
+claiming each ID. Discard deleted or withdrawn entries. Keep the existing
+notification policy and run QA outside the write transaction.
+
+Pending checks survive restarts. A claimed check is best-effort: a crash
+after claim can lose that check rather than replaying an external request.
+No historical articles are enqueued. Roll back web and fetcher together
+with explicit fetcher restart approval. Leave the additive table intact;
+older code ignores it and will not drain pending checks.
+
+## 2026-12-15T00:49:46+01:00 - Isolate invalid sources and guard Reader Picks releases
+
+Reject a malformed source as an individual quality blocker rather than
+aborting selection for the entire UTC day. Rescheduling an existing pick
+keeps its slot. Before release, return a non-cacheable 404 on its HTML and
+intelligence detail URLs and omit it from the intelligence feed and total.
+Maintain the existing 410 for removed article pages.
+
+Require explicit fetcher restart approval before installing or rolling
+back promotion, scoring or fetch-cycle code. Do not silently restart an
+active fetcher. For rollback use the reviewed deploy helper from this
+release with the previous SHA and the fetcher flag. No data migration.
+
+## 2026-12-15T00:32:43+01:00 - Promote same-day stories and link the Reader Picks archive
+
+Replace the 24-hour wait and backlog fallback with a check after ingestion
+and deduplication, including idle cycles for scheduled releases. The first
+qualifying cycle selects the highest indexability score published so far
+that UTC day. Verified views, recency and ID break ties. Keep the existing
+quality gate and unique daily slot. An empty day is not backfilled, and
+withdrawing a pick does not free its slot.
+
+Link the server-rendered /reader-picks archive from home and article pages.
+List nonempty pages of 30 public picks in the core sitemap. Prefer picks
+near each article's publication time in both related coverage groups.
+This changes discovery and eligibility, not Google's indexing decisions.
+
+Rollback: revert this change in web and fetcher together. No schema change
+or rewrite of existing promotion records is required.
+
 ## 2026-12-14T09:38:28+01:00 - Distinguish legacy cleanup warnings from archival failure
 
 Once the historical snapshot has been unlinked, the archive and manifest

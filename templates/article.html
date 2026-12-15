@@ -1545,15 +1545,17 @@
     </div>
 
     <!-- Related Signals (Internal Linking for SEO) -->
-    {% if related_articles %}
     <section data-related-signals-style="digest" class="genui-digest-section mb-24">
         <div class="genui-digest-head">
             <div class="genui-digest-kicker">Continue reading</div>
+            {% if related_articles %}
             <h3 class="genui-digest-title">More reporting around this signal.</h3>
+            {% endif %}
             <p class="genui-digest-note">
-                Related coverage selected to keep the thread going without dropping you into another card wall.
+                <a href="/reader-picks" class="font-bold underline">Browse all Reader Picks</a>
             </p>
         </div>
+        {% if related_articles %}
         <div class="genui-digest-grid">
             {% for related in related_articles %}
             <a href="/article/{{ related.slug }}"
@@ -1577,8 +1579,8 @@
             </a>
             {% endfor %}
         </div>
+        {% endif %}
     </section>
-    {% endif %}
 
 </div>
 

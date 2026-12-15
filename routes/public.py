@@ -19,7 +19,9 @@ from db import get_db_connection, is_database_busy
 from services.article_redirects import find_article_redirect
 from services.confirmation_receipts import ensure_generation_scope
 from services.editorials import get_db_blog_posts
-from services.indexing_promotions import fetch_promoted_articles, is_article_promoted
+from services.indexing_promotions import (
+    READER_PICKS_PAGE_SIZE, fetch_promoted_articles, is_article_promoted,
+)
 from services.mail_admission import require_mail_admission
 from services.newsletter_visibility import public_editions
 from services.resend_webhooks import ensure_resend_webhook_schema
@@ -442,9 +444,10 @@ def index():
         conn.execute("ALTER TABLE articles ADD COLUMN compass_score REAL DEFAULT 0.7")
         conn.commit()
 
-    cats = conn.execute('''
+    published_condition = "is_published = 1 AND julianday(published_at) <= julianday('now')"
+    cats = conn.execute(f'''
         SELECT category, COUNT(*) as cnt FROM articles
-        WHERE category IS NOT NULL AND is_published = 1
+        WHERE category IS NOT NULL AND {published_condition}
         GROUP BY category HAVING cnt > 0
         LIMIT 12
     ''').fetchall()
@@ -470,28 +473,35 @@ def index():
         except (ImportError, Exception) as e:
             logger.warning("Semantic search unavailable, falling back to keyword: %s", e)
 
+        carousel = []
+        grid = []
         if semantic_results:
-            search_mode = 'semantic'
             ranked_ids = [r['id'] for r in semantic_results]
-            score_lookup = {r['id']: r['score'] for r in semantic_results}
-
             placeholders = ','.join('?' * len(ranked_ids))
             rows = conn.execute(
-                f'SELECT * FROM articles WHERE id IN ({placeholders}) AND is_published = 1',
+                f'SELECT * FROM articles WHERE id IN ({placeholders}) AND {published_condition}',
                 ranked_ids
             ).fetchall()
 
             row_map = {dict(r)['id']: r for r in rows}
             grid = [row_map[aid] for aid in ranked_ids if aid in row_map]
+
+        # The semantic index can contain scheduled or withdrawn stories.
+        if grid:
+            search_mode = 'semantic'
             total_arts = len(grid)
-            carousel = []
         else:
             search_mode = 'keyword'
             query = f"%{q}%"
             offset = (page - 1) * ITEMS_PER_PAGE
-            total_arts = conn.execute('SELECT COUNT(*) FROM articles WHERE (title LIKE ? OR gist LIKE ? OR deep_analysis LIKE ?) AND is_published = 1', (query, query, query)).fetchone()[0]
-            grid = conn.execute('SELECT * FROM articles WHERE (title LIKE ? OR gist LIKE ? OR deep_analysis LIKE ?) AND is_published = 1 ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?', (query, query, query, ITEMS_PER_PAGE, offset)).fetchall()
-            carousel = []
+            query_base = (f"FROM articles WHERE {published_condition} "
+                          "AND (title LIKE ? OR gist LIKE ? OR deep_analysis LIKE ?)")
+            params = (query, query, query)
+            total_arts = conn.execute(f"SELECT COUNT(*) {query_base}", params).fetchone()[0]
+            grid = conn.execute(
+                f"SELECT * {query_base} ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?",
+                params + (ITEMS_PER_PAGE, offset),
+            ).fetchall()
     elif cat_arg:
         if cat_arg == 'Editorial':
             # Special handling: editorial category filter shows only editorials
@@ -502,17 +512,14 @@ def index():
             carousel = []
         else:
             offset = (page - 1) * ITEMS_PER_PAGE
-            query_base = 'FROM articles WHERE category = ? AND is_published = 1 AND replace(published_at, "T", " ") <= datetime("now")'
+            query_base = f'FROM articles WHERE category = ? AND {published_condition}'
             query_params = (cat_arg,)
 
-            offset = (page - 1) * ITEMS_PER_PAGE
             total_arts_count = conn.execute(f'SELECT COUNT(*) {query_base}', query_params).fetchone()[0]
             total_arts = total_arts_count
             grid = conn.execute(f'SELECT * {query_base} ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?', query_params + (ITEMS_PER_PAGE, offset)).fetchall()
             carousel = []
     else:
-        published_condition = 'is_published = 1 AND replace(published_at, "T", " ") <= datetime("now")'
-
         # Fetch editorials to merge into the feed
         editorials = _fetch_editorials()
         homepage_grid_editorials = editorials[1:3]
@@ -525,10 +532,10 @@ def index():
             # --- Carousel: Pinned-first hybrid logic ---
             # 1. Manually pinned articles (not expired)
             try:
-                pinned = conn.execute('''
+                pinned = conn.execute(f'''
                     SELECT a.* FROM carousel_slots cs
                     JOIN articles a ON cs.article_id = a.id
-                    WHERE a.is_published = 1
+                    WHERE {published_condition}
                       AND (cs.expires_at IS NULL OR cs.expires_at > datetime('now'))
                     ORDER BY cs.position ASC
                 ''').fetchall()
@@ -603,13 +610,13 @@ def index():
             grid = grid[:HOMEPAGE_GRID_CARD_SLOTS]
 
             total_arts_count = conn.execute(f'SELECT COUNT(*) FROM articles WHERE {published_condition}').fetchone()[0]
-            total_arts = max(0, total_arts_count - len(carousel))
+            total_arts = max(0, total_arts_count - len(all_carousel_ids))
         else:
             db_offset = 10 + homepage_grid_article_slots + ((page - 2) * ITEMS_PER_PAGE)
             grid = conn.execute(
-                '''
+                f'''
                 SELECT * FROM articles
-                WHERE is_published = 1
+                WHERE {published_condition}
                 ORDER BY DATE(published_at) DESC,
                          (importance_score * COALESCE(compass_score, 0.7)) DESC, id DESC
                 LIMIT ? OFFSET ?
@@ -617,7 +624,7 @@ def index():
                 (ITEMS_PER_PAGE, db_offset),
             ).fetchall()
             carousel = []
-            total_arts_count = conn.execute('SELECT COUNT(*) FROM articles WHERE is_published = 1').fetchone()[0]
+            total_arts_count = conn.execute(f'SELECT COUNT(*) FROM articles WHERE {published_condition}').fetchone()[0]
             total_arts = max(0, total_arts_count - 10)
 
     # Phase 4: Trend Intelligence
@@ -632,15 +639,7 @@ def index():
     reader_picks = []
     if page == 1 and not q and not cat_arg:
         try:
-            for article_row in fetch_promoted_articles(conn=conn, limit=3):
-                reader_pick = dict(article_row)
-                try:
-                    reader_pick['design_tokens'] = json.loads(
-                        reader_pick.get('design_tokens') or '{}'
-                    )
-                except (ValueError, json.JSONDecodeError, TypeError):
-                    reader_pick['design_tokens'] = {}
-                reader_picks.append(reader_pick)
+            reader_picks = fetch_promoted_articles(conn=conn, limit=3)
         except Exception as reader_pick_err:
             logger.warning("Reader Picks unavailable: %s", reader_pick_err)
 
@@ -716,6 +715,23 @@ def index():
     return response
 
 
+@public_bp.route('/reader-picks', defaults={'page': 1})
+@public_bp.route('/reader-picks/page/<int:page>')
+def reader_picks(page):
+    picks = fetch_promoted_articles()
+    page_count = max(1, math.ceil(len(picks) / READER_PICKS_PAGE_SIZE))
+    if page < 1 or page > page_count:
+        abort(404)
+    canonical_path = url_for('public.reader_picks', page=page)
+    if request.path != canonical_path:
+        return redirect(canonical_path, code=301)
+    start = (page - 1) * READER_PICKS_PAGE_SIZE
+    return render_template(
+        'reader_picks.html', picks=picks[start:start + READER_PICKS_PAGE_SIZE],
+        page=page, page_count=page_count, force_noindex=not picks,
+    )
+
+
 @public_bp.route('/how-it-works')
 def how_it_works():
     return render_template('how_it_works.html')
@@ -734,7 +750,8 @@ def article(slug):
         )
 
     art = conn.execute(
-        'SELECT * FROM articles WHERE slug = ? AND is_published = 1',
+        """SELECT *, julianday(published_at) <= julianday('now') AS released
+           FROM articles WHERE slug = ? AND is_published = 1""",
         (slug,),
     ).fetchone()
     conn.close()
@@ -742,6 +759,11 @@ def article(slug):
         # 410 Gone — tells Google to permanently drop this URL from index
         # (faster than 404, which Google retries for weeks)
         abort(410)
+    if not art['released']:
+        # A scheduled URL is temporarily unavailable, not permanently gone.
+        return render_template('404.html', force_noindex=True), 404, {
+            'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, follow',
+        }
     d = dict(art)
     try: d['key_details'] = json.loads(art['key_details'])
     except (ValueError, json.JSONDecodeError, TypeError, KeyError): d['key_details'] = []
@@ -757,31 +779,29 @@ def article(slug):
     except (ValueError, json.JSONDecodeError, TypeError, KeyError):
         d['mermaid_diagram'] = None
 
-    # Prefer index-selected pages while preserving category and cross-category variety.
+    # Link nearby reporting instead of pointing every historical page at today's picks.
     conn = get_db_connection()
-    same_cat = conn.execute('''
-        SELECT a.title, a.slug, a.image, a.category, a.published_at, a.gist,
-               CASE WHEN p.article_id IS NULL THEN 0 ELSE 1 END AS is_reader_pick
-        FROM articles a
-        LEFT JOIN google_index_promotions p ON p.article_id = a.id
-        WHERE a.category = ? AND a.id != ? AND a.is_published = 1
-          AND replace(a.published_at, 'T', ' ') <= datetime('now')
-        ORDER BY is_reader_pick DESC, a.published_at DESC LIMIT 3
-    ''', (d['category'], d['id'])).fetchall()
-
-    cross_cat = conn.execute('''
-        SELECT a.title, a.slug, a.image, a.category, a.published_at, a.gist,
-               CASE WHEN p.article_id IS NULL THEN 0 ELSE 1 END AS is_reader_pick
-        FROM articles a
-        LEFT JOIN google_index_promotions p ON p.article_id = a.id
-        WHERE a.category != ? AND a.id != ? AND a.is_published = 1
-          AND replace(a.published_at, 'T', ' ') <= datetime('now')
-        ORDER BY is_reader_pick DESC, a.published_at DESC LIMIT 3
-    ''', (d['category'], d['id'])).fetchall()
-    conn.close()
+    related_rows = []
+    try:
+        for same_category in (True, False):
+            related_rows.extend(conn.execute('''
+                SELECT a.title, a.slug, a.image, a.category, a.published_at, a.gist,
+                       p.article_id IS NOT NULL AS is_reader_pick
+                FROM articles a
+                LEFT JOIN google_index_promotions p ON p.article_id = a.id
+                WHERE (a.category = ?) = ? AND a.id != ? AND a.is_published = 1
+                  AND trim(a.slug) != '' AND trim(a.title) != ''
+                  AND julianday(a.published_at) <= julianday('now')
+                ORDER BY is_reader_pick DESC,
+                         abs(julianday(a.published_at) - julianday(?)),
+                         a.published_at DESC, a.id DESC
+                LIMIT 3
+            ''', (d['category'], same_category, d['id'], d['published_at'])))
+    finally:
+        conn.close()
 
     related_articles = []
-    for r in list(same_cat) + list(cross_cat):
+    for r in related_rows:
         rd = dict(r)
         if rd['image'] and not rd['image'].startswith('http') and not rd['image'].startswith('/'):
             rd['image'] = '/' + rd['image']

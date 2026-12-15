@@ -50,6 +50,14 @@ def init_db():
             shared_at TIMESTAMP
         )
     ''')
+    # The fetcher may start before the web process migrates publication flags.
+    if "is_published" not in {row[1] for row in cursor.execute("PRAGMA table_info(articles)")}:
+        cursor.execute("ALTER TABLE articles ADD COLUMN is_published INTEGER DEFAULT 1")
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS pending_publication_checks (
+            article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE
+        )
+    ''')
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS blog_posts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

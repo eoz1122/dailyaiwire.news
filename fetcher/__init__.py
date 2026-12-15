@@ -36,7 +36,7 @@ sys.stderr.reconfigure(line_buffering=True)
 from fetcher.db_init import init_db, update_last_scan_timestamp
 from fetcher.sources import fetch_all_sources
 from fetcher.ai_processor import process_batch
-from fetcher.persistence import save_to_db, process_social_queue
+from fetcher.persistence import save_to_db, process_social_queue, run_due_publication_checks
 from remove_duplicates import remove_duplicates
 from social_distributor import SocialDistributor
 from db import get_db_connection
@@ -80,7 +80,14 @@ def main():
     """Single fetch cycle: aggregate → filter → process → save."""
     logger.info("Initializing Database...")
     init_db()
+    try:
+        articles_saved = _ingest_cycle()
+    except Exception:
+        # Failed cycles retry immediately after backoff, bypassing idle ticks.
+        run_due_publication_checks()
+        raise
 
+    # Include newly saved stories and recheck scheduled releases on idle cycles.
     try:
         promoted = promote_next_article()
         if promoted:
@@ -91,10 +98,18 @@ def main():
                 promoted["verified_views_at_promotion"],
             )
         else:
-            logger.warning("No quality-eligible article is available for Google recovery promotion.")
+            logger.info("No eligible Reader Pick published yet today.")
     except Exception as exc:
         logger.error("Google recovery promotion failed without blocking fetch: %s", exc)
 
+    run_due_publication_checks()
+    if articles_saved > 0:
+        logger.info("Generating audio for %d deduplicated articles...", articles_saved)
+        from generate_missing_audio import generate_audio_for_recent_articles
+        generate_audio_for_recent_articles(limit=articles_saved)
+
+
+def _ingest_cycle() -> int:
     # Record scan start time
     scan_start_time = datetime.utcnow()
 
@@ -105,7 +120,7 @@ def main():
         logger.info("Everything up to date. No new intelligence to process.")
         # Advance frontier even if no articles passed the high-signal filter
         update_last_scan_timestamp(scan_start_time)
-        return
+        return 0
 
     logger.info("New High-Signal Articles to Process: %d", len(new_articles))
 
@@ -140,7 +155,7 @@ def main():
         else:
             logger.warning("⚠️ No articles left after analysis caps. Skipping expensive processing.")
         update_last_scan_timestamp(scan_start_time)
-        return
+        return 0
 
     if len(new_articles) > len(limited_articles):
         logger.warning(
@@ -186,12 +201,7 @@ def main():
     # Run deduplication BEFORE generating expensive audio
     logger.info("Running deduplication before audio generation...")
     remove_duplicates(seq_threshold=0.8, word_threshold=0.6)
-
-    # Now generate audio only for articles that survived deduplication
-    if articles_saved > 0:
-        logger.info("Generating audio for %d deduplicated articles...", articles_saved)
-        from generate_missing_audio import generate_audio_for_recent_articles
-        generate_audio_for_recent_articles(limit=articles_saved)
+    return articles_saved
 
 
 def main_loop():
@@ -210,6 +220,8 @@ def main_loop():
                 logger.info("⏰ Starting scheduled fetch cycle at %s", time.strftime('%H:%M:%S'))
                 main()
                 last_fetch_time = time.time()
+            else:
+                run_due_publication_checks()
 
             # Social posting is now handled exclusively by tweet_scheduler.py
             # process_social_queue()

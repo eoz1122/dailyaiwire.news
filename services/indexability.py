@@ -125,8 +125,12 @@ def _source_url_points(source_url: Any) -> tuple[int, str | None]:
     if not source_url_text:
         return 0, "source_url"
 
-    parsed = urlparse(source_url_text)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    try:
+        parsed = urlparse(source_url_text)
+        # urllib validates bracketed hosts at parse time but ports only on access.
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0:
+            return 0, "source_url"
+    except ValueError:
         return 0, "source_url"
     if parsed.path in {"", "/"} and not parsed.query:
         domain = parsed.netloc.lower().removeprefix("www.")

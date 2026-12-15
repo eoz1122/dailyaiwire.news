@@ -395,9 +395,10 @@ def api_intelligence():
 
     conn = get_db_connection()
 
+    visible = "is_published = 1 AND julianday(published_at) <= julianday('now')"
     query_parts = ["SELECT id, slug, title, category, gist, why_it_matters, key_details, "
                    "importance_score, source, source_url, published_at, hashtags "
-                   "FROM articles WHERE is_published = 1"]
+                   "FROM articles WHERE " + visible]
     params = []
 
     if category:
@@ -416,7 +417,7 @@ def api_intelligence():
     params.append(limit)
 
     rows = conn.execute(" ".join(query_parts), params).fetchall()
-    total = conn.execute("SELECT COUNT(*) FROM articles WHERE is_published = 1").fetchone()[0]
+    total = conn.execute("SELECT COUNT(*) FROM articles WHERE " + visible).fetchone()[0]
     conn.close()
 
     articles = []
@@ -466,13 +467,14 @@ def api_intelligence_detail(slug):
                   deep_analysis, source, source_url, published_at, narration_script,
                   thought_provoking_question, importance_score, original_author,
                   hashtags, design_tokens
-           FROM articles WHERE slug = ? AND is_published = 1""",
+           FROM articles WHERE slug = ? AND is_published = 1
+             AND julianday(published_at) <= julianday('now')""",
         (slug,),
     ).fetchone()
     conn.close()
 
     if not art:
-        return {"error": "Article not found", "slug": slug}, 404
+        return {"error": "Article not found", "slug": slug}, 404, {"Cache-Control": "no-store"}
 
     d = dict(art)
 

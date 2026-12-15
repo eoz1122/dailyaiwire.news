@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
 
 def _article(**overrides):
@@ -31,6 +31,15 @@ def test_indexability_score_accepts_original_high_signal_article():
     assert result.score >= 75
     assert result.sitemap_eligible is True
     assert "deep_analysis" not in result.blockers
+
+
+def test_invalid_source_url_is_a_hard_quality_blocker():
+    from services.indexability import score_article
+
+    for url in ("https://[broken/story", "https://example.com:bad/story", "https://:443/story"):
+        result = score_article(_article(source_url=url))
+        assert not result.sitemap_eligible
+        assert "source_url" in result.blockers
 
 
 def test_indexability_score_rejects_thin_low_signal_article():
@@ -126,8 +135,7 @@ def test_sitemap_core_uses_indexability_gate(client):
     conn.commit()
 
     promoted = promote_next_article(
-        target_day=date(2026, 4, 30),
-        as_of=datetime(2026, 4, 30, 14, 0, tzinfo=timezone.utc),
+        as_of=datetime(2026, 4, 28, 14, 0, tzinfo=timezone.utc),
         conn=conn,
     )
     conn.close()

@@ -1,8 +1,11 @@
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 
+from bs4 import BeautifulSoup
 
-def _insert_article(conn, *, slug, verified_views, views, strong=True, published_at="2026-07-14T12:00:00"):
+
+def _insert_article(conn, *, slug, verified_views, views, strong=True, published_at="2026-07-15T12:00:00"):
     deep_analysis = " ".join(["substantive original analysis"] * (520 if strong else 20))
     conn.execute(
         """
@@ -76,12 +79,26 @@ def test_promote_next_article_uses_verified_views_and_skips_weak_content(_patch_
     )
     conn.commit()
 
-    promoted = promote_next_article(target_day=date(2026, 7, 15), conn=conn)
+    promoted = promote_next_article(as_of=datetime(2026, 7, 15, 14, tzinfo=timezone.utc), conn=conn)
 
     assert promoted["article_id"] == verified_winner_id
     assert promoted["article_id"] != weak_id
     assert promoted["verified_views_at_promotion"] == 90
     conn.close()
+
+
+def test_bad_source_does_not_cancel_an_eligible_pick(_patch_db):
+    from services.indexing_promotions import ensure_google_index_promotions_table, promote_next_article
+
+    with closing(sqlite3.connect(_patch_db)) as conn:
+        ensure_google_index_promotions_table(conn)
+        _cleanup(conn)
+        valid = _insert_article(conn, slug="promotion-test-valid", verified_views=10, views=10)
+        broken = _insert_article(conn, slug="promotion-test-broken", verified_views=0, views=0)
+        conn.execute("UPDATE articles SET source_url=? WHERE id=?", ("https://[broken/story", broken))
+        conn.commit()
+        pick = promote_next_article(as_of=datetime(2026, 7, 15, 14, tzinfo=timezone.utc), conn=conn)
+        assert pick["article_id"] == valid
 
 
 def test_promote_next_article_is_limited_to_one_new_article_per_day(_patch_db):
@@ -101,14 +118,16 @@ def test_promote_next_article_is_limited_to_one_new_article_per_day(_patch_db):
     second_id = _insert_article(
         conn,
         slug="promotion-test-second-day",
+        published_at="2026-07-16T00:00:00Z",
         verified_views=40,
         views=55,
     )
     conn.commit()
 
-    first = promote_next_article(target_day=date(2026, 7, 15), conn=conn)
-    repeated = promote_next_article(target_day=date(2026, 7, 15), conn=conn)
-    second = promote_next_article(target_day=date(2026, 7, 16), conn=conn)
+    now = datetime(2026, 7, 15, 23, 59, tzinfo=timezone.utc)
+    first = promote_next_article(as_of=now, conn=conn)
+    repeated = promote_next_article(as_of=now, conn=conn)
+    second = promote_next_article(as_of=now + timedelta(minutes=1), conn=conn)
 
     assert first["article_id"] == first_id
     assert repeated["article_id"] == first_id
@@ -117,7 +136,8 @@ def test_promote_next_article_is_limited_to_one_new_article_per_day(_patch_db):
     conn.close()
 
 
-def test_promote_next_article_waits_until_article_is_24_hours_old(_patch_db):
+def test_today_quality_beats_traffic_and_excludes_future_and_drafts(_patch_db):
+    from services.indexability import score_article
     from services.indexing_promotions import ensure_google_index_promotions_table, promote_next_article
 
     conn = sqlite3.connect(_patch_db)
@@ -125,22 +145,37 @@ def test_promote_next_article_waits_until_article_is_24_hours_old(_patch_db):
     ensure_google_index_promotions_table(conn)
     _cleanup(conn)
 
-    as_of = datetime(2026, 7, 15, 15, 0, tzinfo=timezone.utc)
-    too_new_id = _insert_article(
+    as_of = datetime(2026, 7, 15, 2, 0, tzinfo=timezone(timedelta(hours=2)))
+    for slug, timestamp in [
+        ("yesterday", "2026-07-14T23:59:59Z"),
+        ("scheduled", "2026-07-15T00:00:01Z"),
+        ("draft", "2026-07-15T00:00:00Z"),
+        ("weak", "2026-07-15T00:00:00Z"),
+    ]:
+        _insert_article(conn, slug="promotion-test-" + slug, published_at=timestamp,
+                        verified_views=5000, views=9999, strong=slug != "weak")
+    conn.execute("UPDATE articles SET is_published=0 WHERE slug='promotion-test-draft'")
+    assert promote_next_article(as_of=as_of, conn=conn) is None
+
+    lower = _insert_article(
         conn,
-        slug="promotion-test-too-new",
+        slug="promotion-test-lower",
         verified_views=1000,
         views=1000,
-        published_at="2026-07-14T15:00:01",
+        published_at="2026-07-15T00:00:00Z",
     )
+    conn.execute("UPDATE articles SET importance_score=45 WHERE id=?", (lower,))
     eligible_id = _insert_article(
         conn,
-        slug="promotion-test-old-enough",
-        verified_views=20,
-        views=30,
-        published_at="2026-07-14T15:00:00",
+        slug="promotion-test-fresh",
+        verified_views=0,
+        views=0,
+        published_at="2026-07-15T02:00:00+02:00",
     )
     conn.commit()
+    scores = [score_article(dict(conn.execute("SELECT * FROM articles WHERE id=?", (ident,)).fetchone()))
+              for ident in (lower, eligible_id)]
+    assert scores[0].sitemap_eligible and scores[0].score < scores[1].score
 
     promoted = promote_next_article(
         target_day=date(2026, 7, 15),
@@ -149,7 +184,10 @@ def test_promote_next_article_waits_until_article_is_24_hours_old(_patch_db):
     )
 
     assert promoted["article_id"] == eligible_id
-    assert promoted["article_id"] != too_new_id
+    assert promoted["promoted_on"] == "2026-07-15"
+    conn.execute("UPDATE articles SET is_published=0 WHERE id=?", (eligible_id,))
+    promote_next_article(as_of=as_of + timedelta(hours=1), conn=conn)
+    assert conn.execute("SELECT COUNT(*) FROM google_index_promotions").fetchone()[0] == 1
     conn.close()
 
 
@@ -174,7 +212,7 @@ def test_promote_next_article_prefers_recent_eligible_content(_patch_db):
         slug="promotion-test-recent-reader-pick",
         verified_views=20,
         views=30,
-        published_at="2026-07-14T12:00:00",
+        published_at="2026-07-15T14:59:00",
     )
     conn.commit()
 
@@ -187,6 +225,66 @@ def test_promote_next_article_prefers_recent_eligible_content(_patch_db):
     assert promoted["article_id"] == recent_id
     assert promoted["article_id"] != stale_popular_id
     conn.close()
+
+
+def test_fetch_cycle_picks_after_dedup_and_rechecks_when_idle(monkeypatch):
+    import fetcher
+    import sys
+    from types import SimpleNamespace
+
+    events = []
+    batches = iter([[{"title": "Synthetic"}], []])
+    monkeypatch.setattr(fetcher, "init_db", lambda: None)
+    monkeypatch.setattr(fetcher, "fetch_all_sources", lambda: next(batches))
+    monkeypatch.setattr(fetcher, "update_last_scan_timestamp", lambda stamp: None)
+    monkeypatch.setattr(fetcher, "process_batch", lambda batch: batch)
+    monkeypatch.setattr(fetcher, "remove_duplicates", lambda **kw: events.append("dedup"))
+    monkeypatch.setattr(fetcher, "promote_next_article", lambda: events.append("pick"))
+    monkeypatch.setattr(fetcher, "run_due_publication_checks", lambda: events.append("checks"))
+    monkeypatch.setattr(fetcher, "time", SimpleNamespace(sleep=lambda seconds: None))
+    monkeypatch.setenv("FETCHER_MAX_ANALYZED_ARTICLES_PER_DAY", "0")
+    monkeypatch.setenv("FETCHER_MAX_ARTICLES", "16")
+    monkeypatch.setitem(sys.modules, "generate_missing_audio", SimpleNamespace(
+        generate_audio_for_recent_articles=lambda limit: events.append("audio")))
+
+    def save(*args, **kwargs):
+        events.append("save")
+        return SimpleNamespace(articles_saved=1, posts_count=0)
+
+    monkeypatch.setattr(fetcher, "save_to_db", save)
+    fetcher.main()
+    fetcher.main()
+    assert events == ["save", "dedup", "pick", "checks", "audio", "pick", "checks"]
+
+
+def test_repeated_ingestion_failures_still_drain_pending_checks(monkeypatch):
+    import fetcher
+    from types import SimpleNamespace
+
+    events = []
+    sleeps = []
+
+    def clock():
+        if len(sleeps) >= 2:
+            raise KeyboardInterrupt
+        return 10000 + sum(sleeps)
+
+    def fail_ingestion():
+        events.append("ingest")
+        raise RuntimeError("synthetic ingestion failure")
+
+    monkeypatch.setattr(fetcher, "time", SimpleNamespace(
+        time=clock, sleep=sleeps.append, strftime=lambda fmt: "00:00:00",
+    ))
+    monkeypatch.setattr(fetcher, "init_db", lambda: None)
+    monkeypatch.setattr(fetcher, "_ingest_cycle", fail_ingestion)
+    monkeypatch.setattr(fetcher, "run_due_publication_checks", lambda: events.append("checks"))
+    monkeypatch.setattr(fetcher, "promote_next_article", lambda: events.append("pick"))
+
+    fetcher.main_loop()
+
+    assert events == ["ingest", "checks", "ingest", "checks"]
+    assert sleeps == [60, 60]
 
 
 def test_article_robots_and_sitemap_are_controlled_by_promotion(client, _patch_db):
@@ -237,6 +335,46 @@ def test_article_robots_and_sitemap_are_controlled_by_promotion(client, _patch_d
     assert "promotion-test-not-indexable-yet" not in sitemap_xml
 
 
+def test_rescheduled_pick_is_temporarily_hidden_without_freeing_slot(client, _patch_db):
+    from services.indexing_promotions import ensure_google_index_promotions_table, promote_next_article
+
+    slug = "promotion-test-rescheduled"
+    now = datetime(2026, 7, 15, 14, tzinfo=timezone.utc)
+    with closing(sqlite3.connect(_patch_db)) as conn:
+        ensure_google_index_promotions_table(conn)
+        _cleanup(conn)
+        try:
+            pick = _insert_article(conn, slug=slug, verified_views=20, views=20)
+            _insert_article(conn, slug="promotion-test-other", verified_views=1, views=1)
+            assert promote_next_article(as_of=now, conn=conn)["article_id"] == pick
+            conn.execute("UPDATE articles SET published_at='2099-01-01T12:00:00Z' WHERE id=?", (pick,))
+            conn.commit()
+            assert promote_next_article(as_of=now, conn=conn)["article_id"] == pick
+            hidden = client.get(f"/article/{slug}")
+            assert hidden.status_code == 404
+            assert hidden.cache_control.no_store
+            assert b"noindex, follow" in hidden.data
+            assert f"High-value indexing candidate {slug}".encode() not in hidden.data
+            assert b"substantive original analysis" not in hidden.data
+            assert slug.encode() not in client.get("/sitemap-core.xml").data
+            assert slug.encode() not in client.get("/reader-picks").data
+            detail = client.get(f"/api/intelligence/{slug}")
+            assert detail.status_code == 404 and detail.cache_control.no_store
+            feed = client.get("/api/intelligence").get_json()
+            assert slug not in {row["slug"] for row in feed["articles"]}
+
+            conn.execute("UPDATE articles SET published_at='2026-07-15T12:00:00Z' WHERE id=?", (pick,))
+            conn.commit()
+            released = client.get(f"/article/{slug}")
+            assert released.status_code == 200 and b'content="index, follow' in released.data
+            assert client.get(f"/api/intelligence/{slug}").status_code == 200
+            assert client.get("/api/intelligence").get_json()["meta"]["total_articles"] == (
+                feed["meta"]["total_articles"] + 1
+            )
+        finally:
+            _cleanup(conn)
+
+
 def test_homepage_and_related_section_link_to_reader_picks(client, _patch_db):
     from services.indexing_promotions import ensure_google_index_promotions_table
 
@@ -271,6 +409,60 @@ def test_homepage_and_related_section_link_to_reader_picks(client, _patch_db):
     assert '>Reader Picks</h2>' in homepage_html
     assert 'data-reader-pick-slug="promotion-test-reader-pick"' in homepage_html
     assert 'href="/article/promotion-test-reader-pick"' in article_html
+
+
+def test_reader_picks_archive_reaches_every_public_pick(client, _patch_db):
+    from services.indexing_promotions import ensure_google_index_promotions_table
+
+    with closing(sqlite3.connect(_patch_db)) as conn:
+        ensure_google_index_promotions_table(conn)
+        _cleanup(conn)
+        try:
+            empty = client.get("/reader-picks")
+            assert empty.status_code == 200
+            assert b"noindex, follow" in empty.data
+            assert b"/reader-picks" not in client.get("/sitemap-core.xml").data
+            start = date(2025, 1, 1)
+            for i in range(155):
+                day = (start + timedelta(days=i)).isoformat()
+                ident = _insert_article(conn, slug=f"promotion-test-{i}", verified_views=0,
+                                        views=0, published_at=day + "T12:00:00Z")
+                conn.execute("INSERT INTO google_index_promotions(article_id, promoted_on) VALUES (?, ?)",
+                             (ident, day))
+            conn.execute("UPDATE articles SET is_published=0 WHERE slug='promotion-test-153'")
+            conn.execute("UPDATE articles SET published_at='2099-01-01' WHERE slug='promotion-test-154'")
+            _insert_article(conn, slug="promotion-test-unselected", verified_views=999, views=999)
+            conn.commit()
+            homepage = BeautifulSoup(client.get("/").data, "html.parser")
+            assert homepage.select_one('a[href="/reader-picks"]')
+            assert homepage.select_one("[data-reader-pick-slug]")["data-reader-pick-slug"] == "promotion-test-152"
+            article = BeautifulSoup(client.get("/article/promotion-test-1").data, "html.parser")
+            assert article.select_one('a[href="/reader-picks"]')
+            assert article.select_one('a[href="/article/promotion-test-0"]')
+
+            paths = ["/reader-picks"]
+            links = []
+            for path in paths:
+                response = client.get(path)
+                assert response.status_code == 200
+                page = BeautifulSoup(response.data, "html.parser")
+                assert page.select_one('link[rel=canonical]')["href"] == "https://dailyaiwire.news" + path
+                assert page.select_one('meta[name=robots]')["content"].startswith("index,")
+                links.extend(a["href"] for a in page.select('a[href^="/article/"]'))
+                for a in page.select('a[href^="/reader-picks/page/"]'):
+                    if a["href"] not in paths:
+                        paths.append(a["href"])
+            assert len(paths) == 6
+            assert links == [f"/article/promotion-test-{i}" for i in reversed(range(153))]
+            xml = client.get("/sitemap-core.xml").get_data(as_text=True)
+            for path in paths:
+                assert f"<loc>https://dailyaiwire.news{path}</loc>" in xml
+            for hidden in ("promotion-test-153", "promotion-test-154", "promotion-test-unselected"):
+                assert hidden not in xml
+            assert client.get("/reader-picks/page/7").status_code == 404
+            assert client.get("/reader-picks/page/1").location.endswith("/reader-picks")
+        finally:
+            _cleanup(conn)
 
 
 def test_promotion_lookup_does_not_run_schema_ddl_after_migration(_patch_db, monkeypatch):

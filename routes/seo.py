@@ -3,14 +3,15 @@ SEO routes — DailyAIWire.news
 Sitemap, robots.txt, RSS feed, and favicon.
 """
 import json
+import math
 from datetime import datetime
 from email.utils import formatdate
 
-from flask import Blueprint, render_template, Response, make_response, current_app
+from flask import Blueprint, render_template, Response, make_response, current_app, url_for
 
 from db import get_db_connection
 from services.editorials import get_combined_lab_posts
-from services.indexing_promotions import fetch_promoted_articles
+from services.indexing_promotions import READER_PICKS_PAGE_SIZE, fetch_promoted_articles
 import logging
 
 logger = logging.getLogger('seo')
@@ -381,7 +382,11 @@ def sitemap_core():
 
     # Recovery mode: the fetcher promotes at most one article per UTC day.
     try:
-        for article in fetch_promoted_articles():
+        picks = fetch_promoted_articles()
+        for page in range(1, math.ceil(len(picks) / READER_PICKS_PAGE_SIZE) + 1):
+            path = url_for("public.reader_picks", page=page)
+            pages.append([base_url + path, 0.7, "daily", now_str])
+        for article in picks:
             pages.append([
                 f"{base_url}/article/{article['slug']}",
                 0.8,

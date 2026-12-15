@@ -8,6 +8,7 @@ import uuid
 import time
 import sqlite3
 import logging
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, NamedTuple
@@ -129,6 +130,44 @@ def _find_research_paper_duplicate(cursor, source_url):
                 "paper_id": paper_id,
             }
     return None
+
+
+def _check_publication(slug: str) -> None:
+    url = f"https://dailyaiwire.news/article/{slug}"
+    notify_google_index(url)
+    run_post_publication_audit(url)
+
+
+def run_due_publication_checks() -> None:
+    """Claim a small batch of released stories without holding a lock during HTTP."""
+    try:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            due = conn.execute("""
+                SELECT p.article_id FROM pending_publication_checks p
+                LEFT JOIN articles a ON a.id = p.article_id
+                WHERE a.is_published IS NOT 1 OR julianday(a.published_at) <= julianday('now')
+                ORDER BY p.article_id LIMIT 5
+            """).fetchall()
+            for (article_id,) in due:
+                # Recheck each release after any network waits for the previous one.
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute("""
+                        SELECT a.slug, a.is_published, julianday(a.published_at) <= julianday('now')
+                        FROM pending_publication_checks p
+                        LEFT JOIN articles a ON a.id = p.article_id
+                        WHERE p.article_id = ?
+                    """, (article_id,)).fetchone()
+                    if row is None:
+                        continue
+                    slug, published, released = row
+                    if published and not released:
+                        continue
+                    conn.execute("DELETE FROM pending_publication_checks WHERE article_id = ?", (article_id,))
+                if published and slug:
+                    _check_publication(slug)
+    except Exception:
+        logger.exception("Deferred publication checks interrupted; unclaimed checks remain queued")
 
 
 def save_to_db(processed_articles: List[Dict], original_batch: List[Dict], distributor=None, social_limit=2, posts_count=0, audio_gen=None):
@@ -389,7 +428,7 @@ def save_to_db(processed_articles: List[Dict], original_batch: List[Dict], distr
                 _orig_dt = _now_utc
 
             # Base time is the later of: original publish time or now (never backdate)
-            _base_dt = max(_orig_dt, _now_utc)
+            _base_dt = max(_orig_dt.astimezone(timezone.utc), _now_utc)
             _final_published_dt = _base_dt + timedelta(minutes=_SOURCE_SPREAD_MINUTES * _offset_count)
             _final_published = _final_published_dt.strftime('%Y-%m-%dT%H:%M:%S+00:00')
 
@@ -449,16 +488,16 @@ def save_to_db(processed_articles: List[Dict], original_batch: List[Dict], distr
                 art.get('ai_model_used'),
             ))
 
-            # Release the write lock before post-publish hooks open their own DB connections.
+            scheduled = _final_published_dt > _now_utc
+            if scheduled:
+                conn.execute("INSERT INTO pending_publication_checks(article_id) VALUES (?)",
+                             (cursor.lastrowid,))
+            # Commit the schedule with the article before running external hooks.
             conn.commit()
             articles_saved += 1
 
-            # TRIGGER GOOGLE INDEXING (Instant Crawl)
-            local_url = f"https://dailyaiwire.news/article/{final_slug}"
-            notify_google_index(local_url)
-
-            # RUN QA AUDIT (Self-Correction)
-            run_post_publication_audit(local_url)
+            if not scheduled:
+                _check_publication(final_slug)
 
             # INDEX INTO QDRANT (Editorial Compass — Phase 0)
             try:
@@ -484,6 +523,7 @@ def save_to_db(processed_articles: List[Dict], original_batch: List[Dict], distr
             pass
 
         except Exception as e:
+            conn.rollback()
             logger.error("Error saving article %s: %s", art.get('headline'), e)
 
     conn.close()
