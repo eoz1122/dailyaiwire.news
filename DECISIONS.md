@@ -1,6 +1,26 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-15T21:03:33+01:00 - R8 ingestion cycle metrics
+
+Reconcile the metrics boundary from the saved PR #28 fetcher and PR #25
+processor without porting unrelated source, budget or lead-selection changes.
+One FetcherCycleMetrics instance travels through collection, batch preparation,
+triage, validated analysis and saves. Count returned results once after mapping,
+not per attempt. Record empty and failed cycles as well. A metrics write
+failure must not retry ingestion or mask its exception. Keep exception types
+only in failure metadata, not URLs, contacts or provider payloads.
+
+The current main collector has no separate post-collection freshness pass.
+Raw and fresh counts therefore both describe unique candidates after the
+existing scan checks and before the 100-headline cap. Do not compare their
+ratio with production until the source-date and freshness rules are reconciled.
+The deduplicated count is measured after the existing 40-candidate cap.
+
+Local only. Revert this change as a unit to stop recording cycle summaries.
+No historical rows need editing or removal. Never replace the deployed
+sources or processor wholesale with this partial reconciliation.
+
 ## 2026-12-15T01:01:13+01:00 - Publish links and run checks only after release
 
 Use the article detail page's UTC release rule for search, categories,

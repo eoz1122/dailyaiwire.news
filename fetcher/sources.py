@@ -760,7 +760,7 @@ def _remember_research_paper(link: str, known_research_ids: set[str]) -> None:
         known_research_ids.add(paper_id)
 
 
-def fetch_all_sources() -> List[Dict]:
+def fetch_all_sources(*, metrics=None) -> List[Dict]:
     """Fetches news from multiple specific AI feeds and Google News."""
     # 1. Fetch Active Sources from DB
     conn = sqlite3.connect(DB_PATH)
@@ -1004,6 +1004,11 @@ def fetch_all_sources() -> List[Dict]:
     all_articles = list(unique_articles.values())
     quality_conn.close()
 
+    if metrics is not None:
+        # This branch applies scan-time checks during collection, not a second freshness filter.
+        metrics.raw_candidates = len(all_articles)
+        metrics.fresh_candidates = len(all_articles)
+
     if not all_articles:
         logger.info("📭 No new articles found since last scan.")
         return []
@@ -1069,4 +1074,9 @@ def fetch_all_sources() -> List[Dict]:
         logger.warning("⚠️ High Volume Warning: Capping %d candidates to 40 to protect budget.", len(candidates))
         candidates = candidates[:40]
 
-    return filter_high_signal_headlines(candidates, recent_titles)
+    if metrics is not None:
+        metrics.deduplicated_candidates = len(candidates)
+    selected = filter_high_signal_headlines(candidates, recent_titles)
+    if metrics is not None:
+        metrics.headline_selected = len(selected)
+    return selected

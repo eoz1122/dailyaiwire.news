@@ -1041,6 +1041,9 @@ def test_triage_falls_back_after_two_invalid_decision_sets(monkeypatch):
 
 
 def test_process_batch_retries_duplicate_analysis_ids_and_restores_source_batch_ids(monkeypatch):
+    from services.fetcher_metrics import FetcherCycleMetrics
+
+    metrics = FetcherCycleMetrics()
     analysis_calls = []
 
     def analysis(batch_id, headline):
@@ -1118,10 +1121,12 @@ def test_process_batch_retries_duplicate_analysis_ids_and_restores_source_batch_
             {"title": "Low Signal", "link": "https://example.com/0"},
             {"title": "Security Source", "link": "https://example.com/1"},
             {"title": "Policy Source", "link": "https://example.com/2"},
-        ]
+        ],
+        metrics=metrics,
     )
 
     assert len(analysis_calls) == 2
+    assert (metrics.content_prepared, metrics.triage_kept, metrics.analysis_returned) == (3, 2, 2)
     assert "ARTICLE ID: 0" in analysis_calls[0]
     assert "ARTICLE ID: 1" in analysis_calls[0]
     assert "ARTICLE ID: 2" not in analysis_calls[0]
