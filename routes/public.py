@@ -473,8 +473,9 @@ def index():
         except (ImportError, Exception) as e:
             logger.warning("Semantic search unavailable, falling back to keyword: %s", e)
 
+        carousel = []
+        grid = []
         if semantic_results:
-            search_mode = 'semantic'
             ranked_ids = [r['id'] for r in semantic_results]
             placeholders = ','.join('?' * len(ranked_ids))
             rows = conn.execute(
@@ -484,8 +485,11 @@ def index():
 
             row_map = {dict(r)['id']: r for r in rows}
             grid = [row_map[aid] for aid in ranked_ids if aid in row_map]
+
+        # The semantic index can contain scheduled or withdrawn stories.
+        if grid:
+            search_mode = 'semantic'
             total_arts = len(grid)
-            carousel = []
         else:
             search_mode = 'keyword'
             query = f"%{q}%"
@@ -498,7 +502,6 @@ def index():
                 f"SELECT * {query_base} ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?",
                 params + (ITEMS_PER_PAGE, offset),
             ).fetchall()
-            carousel = []
     elif cat_arg:
         if cat_arg == 'Editorial':
             # Special handling: editorial category filter shows only editorials

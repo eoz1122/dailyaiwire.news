@@ -80,7 +80,12 @@ def main():
     """Single fetch cycle: aggregate → filter → process → save."""
     logger.info("Initializing Database...")
     init_db()
-    articles_saved = _ingest_cycle()
+    try:
+        articles_saved = _ingest_cycle()
+    except Exception:
+        # Failed cycles retry immediately after backoff, bypassing idle ticks.
+        run_due_publication_checks()
+        raise
 
     # Include newly saved stories and recheck scheduled releases on idle cycles.
     try:

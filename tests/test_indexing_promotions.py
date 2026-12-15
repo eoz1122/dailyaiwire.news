@@ -257,6 +257,36 @@ def test_fetch_cycle_picks_after_dedup_and_rechecks_when_idle(monkeypatch):
     assert events == ["save", "dedup", "pick", "checks", "audio", "pick", "checks"]
 
 
+def test_repeated_ingestion_failures_still_drain_pending_checks(monkeypatch):
+    import fetcher
+    from types import SimpleNamespace
+
+    events = []
+    sleeps = []
+
+    def clock():
+        if len(sleeps) >= 2:
+            raise KeyboardInterrupt
+        return 10000 + sum(sleeps)
+
+    def fail_ingestion():
+        events.append("ingest")
+        raise RuntimeError("synthetic ingestion failure")
+
+    monkeypatch.setattr(fetcher, "time", SimpleNamespace(
+        time=clock, sleep=sleeps.append, strftime=lambda fmt: "00:00:00",
+    ))
+    monkeypatch.setattr(fetcher, "init_db", lambda: None)
+    monkeypatch.setattr(fetcher, "_ingest_cycle", fail_ingestion)
+    monkeypatch.setattr(fetcher, "run_due_publication_checks", lambda: events.append("checks"))
+    monkeypatch.setattr(fetcher, "promote_next_article", lambda: events.append("pick"))
+
+    fetcher.main_loop()
+
+    assert events == ["ingest", "checks", "ingest", "checks"]
+    assert sleeps == [60, 60]
+
+
 def test_article_robots_and_sitemap_are_controlled_by_promotion(client, _patch_db):
     from services.indexing_promotions import ensure_google_index_promotions_table
 

@@ -61,6 +61,13 @@ def test_search_filters_before_count_and_limit(listing):
     assert len(results["articles"]) == 9
 
 
+def test_scheduled_only_semantic_hits_fall_back_to_released_keywords(listing):
+    results = listing("/?q=Needle", range(27, 47))
+    assert results["search_mode"] == "keyword"
+    assert results["total_pages"] == 1
+    assert [a["slug"] for a in results["articles"]] == [f"released-{i}" for i in range(8, -1, -1)]
+
+
 def test_semantic_results_keep_visible_rank_order(listing):
     results = listing("/?q=Needle", [30, 2, 31, 1, *range(32, 43)])
     assert results["search_mode"] == "semantic"
