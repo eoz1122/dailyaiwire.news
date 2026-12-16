@@ -336,6 +336,76 @@ def test_build_google_news_context_adds_publisher_and_wire_hint():
     assert len(context) > 120
 
 
+def test_deterministic_candidate_gate_blocks_low_signal_and_same_cycle_duplicates():
+    articles = [
+        {
+            "title": "OpenAI releases GPT-6 reasoning model for enterprise agents",
+            "source": "OpenAI",
+        },
+        {
+            "title": "OpenAI launches GPT-6 reasoning model for enterprise customers",
+            "source": "Reuters",
+        },
+        {
+            "title": "Top AI SEO tools for marketers in 2026",
+            "source": "PR Newswire",
+        },
+        {
+            "title": "EU regulation expands frontier AI incident reporting",
+            "source": "Reuters",
+        },
+    ]
+
+    filtered = src._apply_deterministic_candidate_quality_gate(articles)
+
+    assert [article["title"] for article in filtered] == [
+        "OpenAI releases GPT-6 reasoning model for enterprise agents",
+        "EU regulation expands frontier AI incident reporting",
+    ]
+
+
+def test_small_batch_uses_deterministic_candidate_gate_without_ai(monkeypatch):
+    monkeypatch.setattr(
+        src,
+        "AIGateway",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Small batches must not require an AI filter")
+        ),
+    )
+    articles = [
+        {
+            "title": "NVIDIA unveils inference chip for data centers",
+            "source": "NVIDIA",
+        },
+        {
+            "title": "NVIDIA launches new inference chip for AI data centers",
+            "source": "Reuters",
+        },
+        {
+            "title": "Sponsored: best AI productivity app discount",
+            "source": "AccessWire",
+        },
+        {
+            "title": "Court introduces disclosure rules for AI-generated evidence",
+            "source": "Reuters",
+        },
+    ]
+
+    filtered = src.filter_high_signal_headlines(articles, recent_titles=[])
+
+    assert [article["title"] for article in filtered] == [
+        "NVIDIA unveils inference chip for data centers",
+        "Court introduces disclosure rules for AI-generated evidence",
+    ]
+
+
+def test_all_low_signal_headlines_stop_before_ai_even_in_large_batches(monkeypatch):
+    monkeypatch.setattr(src, "AIGateway", lambda *a, **k: pytest.fail("unexpected provider"))
+    monkeypatch.setattr(src.budget, "can_make_request", lambda *a, **k: pytest.fail("unexpected budget check"))
+    rows = [{"title": f"Sponsored: best productivity app discount {i}"} for i in range(8)]
+    assert src.filter_high_signal_headlines(rows) == []
+
+
 def test_filter_high_signal_headlines_caps_results_to_dynamic_target(monkeypatch):
     class _FakeResponse:
         usage_metadata = SimpleNamespace(prompt_token_count=10, candidates_token_count=6)

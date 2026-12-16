@@ -22,7 +22,7 @@ from huggingface_hub import HfApi
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 import ai_config
-from services.story_dedup import canonical_research_paper_id, likely_same_story
+from services.story_dedup import canonical_research_paper_id, has_distinct_development, likely_same_story
 from db import DB_PATH
 from fetcher.db_init import get_last_scan_timestamp, get_recent_published_titles, log_processing_attempt
 from fetcher.spam import is_spam, is_ignored_source
@@ -619,6 +619,40 @@ def _headline_signal_score(article: Dict) -> int:
     return score
 
 
+def _apply_deterministic_candidate_quality_gate(
+    articles: List[Dict],
+) -> List[Dict]:
+    """Remove explicit low-signal headlines and same-cycle story duplicates."""
+    selected = []
+    blocked_low_signal = 0
+    blocked_duplicate = 0
+
+    for article in articles:
+        title = (article.get("title") or "").strip()
+        if _headline_signal_score(article) < 0:
+            blocked_low_signal += 1
+            continue
+
+        if any(
+            likely_same_story(title, selected_article.get("title") or "")
+            for selected_article in selected
+        ):
+            blocked_duplicate += 1
+            continue
+
+        selected.append(article)
+
+    if blocked_low_signal or blocked_duplicate:
+        logger.info(
+            "Deterministic candidate gate blocked %d/%d headlines: low_signal=%d, same_cycle_duplicate=%d",
+            blocked_low_signal + blocked_duplicate,
+            len(articles),
+            blocked_low_signal,
+            blocked_duplicate,
+        )
+    return selected
+
+
 def _is_research_aggregator(article: Dict) -> bool:
     source = (article.get("source") or "").lower()
     return any(term in source for term in _RESEARCH_AGGREGATOR_SOURCE_TERMS)
@@ -731,7 +765,9 @@ def filter_high_signal_headlines(articles: List[Dict], recent_titles=None) -> Li
     if not articles:
         return []
 
-    logger.info("AI Pre-Filtering %d headlines for signal quality and deduplication...", len(articles))
+    articles = _apply_deterministic_candidate_quality_gate(articles)
+    if not articles:
+        return []
 
     # OPTIMIZATION: If we have very few articles, don't waste an AI call filtering them.
     if len(articles) <= 5:
@@ -741,24 +777,9 @@ def filter_high_signal_headlines(articles: List[Dict], recent_titles=None) -> Li
     # Keep a moderate candidate flow now that article prompts stay in the cheap short-input bucket.
     target_count = min(12, max(8, len(articles) // 4))
 
-    scored_articles = sorted(
-        [(_headline_signal_score(article), article) for article in articles],
-        key=lambda item: item[0],
-        reverse=True,
-    )
-    non_negative_articles = [article for score, article in scored_articles if score >= 0]
-    ranked_articles = [article for _score, article in scored_articles]
+    ranked_articles = sorted(articles, key=_headline_signal_score, reverse=True)
     candidate_pool_size = min(len(ranked_articles), max(target_count * 2, 12))
-    if non_negative_articles:
-        candidate_articles = _diversify_candidate_pool(
-            non_negative_articles,
-            pool_size=candidate_pool_size,
-        )
-    else:
-        candidate_articles = _diversify_candidate_pool(
-            ranked_articles,
-            pool_size=candidate_pool_size,
-        )
+    candidate_articles = _diversify_candidate_pool(ranked_articles, pool_size=candidate_pool_size)
     if len(candidate_articles) < len(articles):
         logger.info(
             "Heuristic pre-filter trimmed %d headlines to top %d candidates before AI ranking.",
@@ -814,6 +835,11 @@ def filter_high_signal_headlines(articles: List[Dict], recent_titles=None) -> Li
 
 
 def _is_duplicate_of_recent_title(candidate_title: str, recent_title: str) -> bool:
+    if not candidate_title or not recent_title:
+        return False
+    left, right = candidate_title.lower(), recent_title.lower()
+    if left in right or right in left:
+        return not has_distinct_development(candidate_title, recent_title)
     return likely_same_story(candidate_title, recent_title)
 
 
@@ -1088,8 +1114,7 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
     if len(all_articles) > 100:
         all_articles = all_articles[:100]
 
-    # ACTIVATE AI FILTERING WITH 36H DUPLICATE AWARENESS
-    recent_titles = get_recent_published_titles(hours=36)
+    recent_titles = get_recent_published_titles(hours=72)
 
     # FILTER: Remove any URLs we have already ATTEMPTED to process in the last 24h
     conn = sqlite3.connect(DB_PATH)
@@ -1117,19 +1142,7 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
             continue
 
         # 3. Fuzzy Title Match (The "Cheap" Dedup)
-        is_duplicate = False
-        clean_title = art['title'].lower().strip()
-
-        for recent in recent_titles:
-            if clean_title in recent.lower() or recent.lower() in clean_title:
-                is_duplicate = True
-                break
-
-            if _is_duplicate_of_recent_title(clean_title, recent):
-                is_duplicate = True
-                break
-
-        if is_duplicate:
+        if any(_is_duplicate_of_recent_title(art["title"].strip(), recent) for recent in recent_titles):
             continue
 
         candidates.append(art)

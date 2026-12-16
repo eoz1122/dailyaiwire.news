@@ -87,7 +87,7 @@ def _generate_branded_article_image(headline, slug, gist):
     return None
 
 
-def _find_recent_story_duplicate(cursor, title, gist, hours=36):
+def _find_recent_story_duplicate(cursor, title, gist, hours=72):
     rows = cursor.execute(
         """
         SELECT id, title, gist

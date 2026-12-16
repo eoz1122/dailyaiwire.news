@@ -1,6 +1,23 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-16T22:40:10+01:00 - R8 headline quality and duplicate detection
+
+Recover the shared story matcher and semantic candidate filter from 231abb0
+and the deterministic headline gate from b0c130fedf. Reject negative scores
+and same-cycle copies even in small batches, before any provider or budget
+check. Look back 72 hours for recent titles and before saving. Keep the
+36-hour semantic window and exclude distinct developments before ranking
+vector matches. Do not change social publishing or budget accounting.
+
+Use SQLite datetime comparisons for mixed timestamp formats, exclude
+withdrawn stories, and retain scheduled ones to avoid reingesting them.
+Check for an explicit new development even when the candidate contains the
+entire earlier headline. Matching is heuristic and can still miss paraphrases.
+
+Local rollback: revert this commit to restore the 3614a7a behavior. No
+database migration, historical updates or service changes are required.
+
 ## 2026-12-15T23:18:17+01:00 - R8 separate source and release timestamps
 
 Restore the saved PR #28 fetcher storage contract. Store the mapped feed

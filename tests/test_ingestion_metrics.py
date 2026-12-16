@@ -110,6 +110,32 @@ def test_feed_dates_obey_scan_and_freshness(cycle, monkeypatch):
     assert (metrics.raw_candidates, metrics.fresh_candidates, metrics.headline_selected) == (3, 1, 1)
 
 
+def test_recent_title_filter_keeps_followups_and_uses_72_real_hours(cycle, monkeypatch):
+    from fetcher import db_init
+
+    monkeypatch.setattr(db_init, "DB_PATH", sources.DB_PATH)
+    monkeypatch.setattr(sources, "get_recent_published_titles", db_init.get_recent_published_titles)
+    cycle.execute("ALTER TABLE articles ADD COLUMN title TEXT")
+    cycle.execute("ALTER TABLE articles ADD COLUMN published_at TEXT")
+    cycle.execute("ALTER TABLE articles ADD COLUMN is_published INTEGER DEFAULT 1")
+    incident = "Meta Muse AI Agent Leaks User Address"
+    old = "OpenAI Releases Reasoning Model for Healthcare"
+    withdrawn = "NVIDIA Announces Inference Chip for Data Centers"
+    cycle.executemany(
+        "INSERT INTO articles(title, published_at, is_published) VALUES (?, datetime('now', ?), ?)",
+        [(incident, "-71 hours", 1), (old, "-73 hours", 1), (withdrawn, "-12 hours", 0)],
+    )
+    cycle.commit()
+    titles = [incident, f"Regulators Investigate {incident}", old, withdrawn]
+    monkeypatch.setattr(sources, "_fetch_huggingface_papers", lambda: [
+        {"title": title, "link": f"https://example.invalid/story/{i}",
+         "source": "Synthetic", "published": datetime.now(timezone.utc).isoformat()}
+        for i, title in enumerate(titles)
+    ])
+    results = sources.fetch_all_sources()
+    assert [row["title"] for row in results] == titles[1:]
+
+
 def test_stale_papers_do_not_consume_cap_or_trigger_headline_filter(cycle, monkeypatch):
     papers = [{"title": f"Synthetic paper {i}", "link": f"https://example.invalid/paper/{i}",
                "source": "Hugging Face Papers", "published": "2000-01-01"} for i in range(100)]

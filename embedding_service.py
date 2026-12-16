@@ -14,6 +14,7 @@ import logging
 import numpy as np
 from typing import List, Dict, Optional, Tuple
 from datetime import datetime
+from services.story_dedup import has_distinct_development
 
 
 # Lazy-load heavy models to avoid memory on import
@@ -253,13 +254,13 @@ def score_article(title: str, gist: str, why_it_matters: str = "") -> Tuple[floa
     return round(avg_score, 3), similar
 
 
-def _recent_published_article_ids(hours: int = DUPLICATE_RECENCY_HOURS) -> List[int]:
+def _recent_published_article_ids(hours: int = DUPLICATE_RECENCY_HOURS, candidate_title: str = "") -> List[int]:
     """Return published article IDs eligible for recent-story deduplication."""
     try:
         conn = sqlite3.connect(DB_PATH)
         rows = conn.execute(
             """
-            SELECT id
+            SELECT id, title
             FROM articles
             WHERE is_published = 1
               AND published_at IS NOT NULL
@@ -267,7 +268,7 @@ def _recent_published_article_ids(hours: int = DUPLICATE_RECENCY_HOURS) -> List[
             """,
             (f"-{max(1, int(hours))} hours",),
         ).fetchall()
-        return [int(row[0]) for row in rows]
+        return [int(row[0]) for row in rows if not has_distinct_development(candidate_title, row[1] or "")]
     except sqlite3.Error as exc:
         logger.warning("Recent article lookup failed for semantic dedup: %s", exc)
         return []
@@ -287,7 +288,9 @@ def find_duplicates(
     
     Returns the duplicate article info if similarity > threshold, else None.
     """
-    recent_article_ids = _recent_published_article_ids()
+    # Filter explicit new developments before selecting the best vector match,
+    # so a related incident cannot hide a second, actual duplicate follow-up.
+    recent_article_ids = _recent_published_article_ids(candidate_title=title)
     if not recent_article_ids:
         return None
 
