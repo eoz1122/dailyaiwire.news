@@ -16,6 +16,7 @@ from typing import Dict, List, NamedTuple
 from slugify import slugify
 
 from db import DB_PATH, get_db_connection
+from fetcher.source_dates import parse_source_published_at
 from social_distributor import SocialDistributor
 from google_indexer import notify_google_index
 from qa_monitor import run_post_publication_audit
@@ -419,16 +420,11 @@ def save_to_db(processed_articles: List[Dict], original_batch: List[Dict], distr
             source_publish_offsets[_source_key] = _offset_count + 1
 
             _now_utc = datetime.now(timezone.utc)
-            _original_published_str = original.get('published')
-            try:
-                _orig_dt = datetime.fromisoformat(_original_published_str.replace('Z', '+00:00')) if _original_published_str else _now_utc
-                if _orig_dt.tzinfo is None:
-                    _orig_dt = _orig_dt.replace(tzinfo=timezone.utc)
-            except (ValueError, AttributeError):
-                _orig_dt = _now_utc
+            _orig_dt = parse_source_published_at(original.get("published"))
+            _source_published_at = _orig_dt.isoformat(timespec="seconds") if _orig_dt else None
 
             # Base time is the later of: original publish time or now (never backdate)
-            _base_dt = max(_orig_dt.astimezone(timezone.utc), _now_utc)
+            _base_dt = max(_orig_dt or _now_utc, _now_utc)
             _final_published_dt = _base_dt + timedelta(minutes=_SOURCE_SPREAD_MINUTES * _offset_count)
             _final_published = _final_published_dt.strftime('%Y-%m-%dT%H:%M:%S+00:00')
 
@@ -456,8 +452,8 @@ def save_to_db(processed_articles: List[Dict], original_batch: List[Dict], distr
 
             cursor.execute('''
                 INSERT INTO articles
-                (slug, title, image, social_image, category, gist, why_it_matters, bull_case, bear_case, key_details, eli5, deep_analysis, source, source_url, full_json, published_at, audio_male, audio_female, hashtags, original_author, narration_script, thought_provoking_question, importance_score, design_tokens, compass_score, source_content_hash, ai_model_used)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (slug, title, image, social_image, category, gist, why_it_matters, bull_case, bear_case, key_details, eli5, deep_analysis, source, source_url, full_json, published_at, source_published_at, audio_male, audio_female, hashtags, original_author, narration_script, thought_provoking_question, importance_score, design_tokens, compass_score, source_content_hash, ai_model_used)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 final_slug,
                 art.get('headline'),
@@ -475,6 +471,7 @@ def save_to_db(processed_articles: List[Dict], original_batch: List[Dict], distr
                 original.get('link'),
                 json.dumps(art),
                 _final_published,
+                _source_published_at,
                 am,
                 af,
                 json.dumps(art.get('hashtags', [])),

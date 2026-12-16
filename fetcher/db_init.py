@@ -37,6 +37,7 @@ def init_db():
             source_url TEXT UNIQUE,
             full_json TEXT,
             published_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            source_published_at TIMESTAMP,
             audio_male TEXT, -- Path to generated male audio
             audio_female TEXT, -- Path to generated female audio
             narration_script TEXT, -- AI-generated script for 1-minute read
@@ -51,8 +52,11 @@ def init_db():
         )
     ''')
     # The fetcher may start before the web process migrates publication flags.
-    if "is_published" not in {row[1] for row in cursor.execute("PRAGMA table_info(articles)")}:
+    article_columns = {row[1] for row in cursor.execute("PRAGMA table_info(articles)")}
+    if "is_published" not in article_columns:
         cursor.execute("ALTER TABLE articles ADD COLUMN is_published INTEGER DEFAULT 1")
+    if "source_published_at" not in article_columns:
+        cursor.execute("ALTER TABLE articles ADD COLUMN source_published_at TIMESTAMP")
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS pending_publication_checks (
             article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE

@@ -1,6 +1,60 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-15T23:18:17+01:00 - R8 separate source and release timestamps
+
+Restore the saved PR #28 fetcher storage contract. Store the mapped feed
+item's date in articles.source_published_at as UTC ISO 8601 to the second.
+Freshness and storage share one parser. If a date is unavailable or invalid,
+leave it NULL rather than copying the scan or release time. Freshness still
+rejects undated candidates before selection.
+
+Only published_at controls release, including the per-source delay and
+deferred publication checks. Fetcher initialization adds the nullable
+column when missing, without backfilling history or replacing known dates.
+
+Local rollback: revert this commit as a unit to aae93cc. Keep the nullable
+column and its values; the previous fetcher omits it from inserts.
+
+## 2026-12-15T21:17:41+01:00 - R8 source dates and freshness
+
+Restore the collection rules from the saved production source (b0c130fedf)
+before the 100-headline cap. The RSS watermark still applies first. Prefer
+published_parsed, fall back to updated_parsed when absent and skip undated or
+invalid entries instead of inventing a scan-time publication date. Use the
+pinned Hugging Face client's public daily papers metadata without credentials;
+handle failures during iteration without discarding other sources.
+
+Compare in UTC and reject future or unknown dates. Accept the exact age
+boundary: news 72 hours, research aggregators 7 days, designated technical
+sources 14 days by default. Keep existing source-specific prefilters. Raw
+and fresh metrics now bracket this filter. No change to scheduling, indexing,
+the database schema or stored articles. Persisting a separate source timestamp
+is outside this collection change.
+
+Local rollback: revert this commit to restore 3f9de85 and its collection
+behavior. No database rollback is needed.
+
+## 2026-12-15T21:03:33+01:00 - R8 ingestion cycle metrics
+
+Reconcile the metrics boundary from the saved PR #28 fetcher and PR #25
+processor without porting unrelated source, budget or lead-selection changes.
+One FetcherCycleMetrics instance travels through collection, batch preparation,
+triage, validated analysis and saves. Count returned results once after mapping,
+not per attempt. Record empty and failed cycles as well. A metrics write
+failure must not retry ingestion or mask its exception. Keep exception types
+only in failure metadata, not URLs, contacts or provider payloads.
+
+The current main collector has no separate post-collection freshness pass.
+Raw and fresh counts therefore both describe unique candidates after the
+existing scan checks and before the 100-headline cap. Do not compare their
+ratio with production until the source-date and freshness rules are reconciled.
+The deduplicated count is measured after the existing 40-candidate cap.
+
+Local only. Revert this change as a unit to stop recording cycle summaries.
+No historical rows need editing or removal. Never replace the deployed
+sources or processor wholesale with this partial reconciliation.
+
 ## 2026-12-15T01:01:13+01:00 - Publish links and run checks only after release
 
 Use the article detail page's UTC release rule for search, categories,

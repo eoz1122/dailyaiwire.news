@@ -202,7 +202,7 @@ def _triage_batch(records: List[Dict]) -> List[Dict]:
         return records
 
 
-def process_batch(batch: List[Dict]):
+def process_batch(batch: List[Dict], *, metrics=None):
     """
     Sends a batch of articles to Gemini for processing.
     """
@@ -314,7 +314,11 @@ def process_batch(batch: List[Dict]):
         logger.warning("⚠️ All articles in this batch were skipped due to low content.")
         return []
 
+    if metrics is not None:
+        metrics.content_prepared += len(prepared_records)
     prepared_records = _triage_batch(prepared_records)
+    if metrics is not None:
+        metrics.triage_kept += len(prepared_records)
     if not prepared_records:
         logger.info("Flash-Lite triage blocked all %d prepared articles in this batch.", len(batch))
         return []
@@ -390,6 +394,8 @@ def process_batch(batch: List[Dict]):
                             if art.get('status') == "INSUFFICIENT_DATA":
                                 log_processing_attempt(item_ref['link'], status="INSUFFICIENT_DATA")
 
+                if metrics is not None:
+                    metrics.analysis_returned += len(processed)
                 return processed
             except AnalysisMappingError as mapping_error:
                 logger.error("Article analysis provenance mismatch: %s", mapping_error)

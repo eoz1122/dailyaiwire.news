@@ -41,6 +41,7 @@ from remove_duplicates import remove_duplicates
 from social_distributor import SocialDistributor
 from db import get_db_connection
 from services.indexing_promotions import promote_next_article
+from services.fetcher_metrics import FetcherCycleMetrics, record_fetcher_cycle
 
 
 def _count_analyzed_articles_for_day(target_day: date) -> int:
@@ -76,12 +77,12 @@ def _limit_articles_for_cycle(new_articles, *, per_cycle_cap: int, daily_cap: in
     return capped[:remaining_today]
 
 
-def main():
-    """Single fetch cycle: aggregate → filter → process → save."""
+def _run_cycle(metrics: FetcherCycleMetrics):
+    """Run one fetch cycle while accumulating stage counts."""
     logger.info("Initializing Database...")
     init_db()
     try:
-        articles_saved = _ingest_cycle()
+        articles_saved = _ingest_cycle(metrics)
     except Exception:
         # Failed cycles retry immediately after backoff, bypassing idle ticks.
         run_due_publication_checks()
@@ -109,12 +110,12 @@ def main():
         generate_audio_for_recent_articles(limit=articles_saved)
 
 
-def _ingest_cycle() -> int:
+def _ingest_cycle(metrics: FetcherCycleMetrics) -> int:
     # Record scan start time
     scan_start_time = datetime.utcnow()
 
     logger.info("Aggregating Intelligence from Multiple Sources...")
-    new_articles = fetch_all_sources()
+    new_articles = fetch_all_sources(metrics=metrics)
 
     if not new_articles:
         logger.info("Everything up to date. No new intelligence to process.")
@@ -136,6 +137,7 @@ def _ingest_cycle() -> int:
         daily_cap=DAILY_ANALYSIS_CAP,
         analyzed_today=analyzed_today,
     )
+    metrics.cap_selected = len(limited_articles)
 
     if DAILY_ANALYSIS_CAP > 0:
         remaining_today = max(DAILY_ANALYSIS_CAP - analyzed_today, 0)
@@ -173,7 +175,7 @@ def _ingest_cycle() -> int:
     for i in range(0, len(new_articles), batch_size):
         batch = new_articles[i:i + batch_size]
         logger.info("Processing batch %d (%d articles)...", i//batch_size + 1, len(batch))
-        processed = process_batch(batch)
+        processed = process_batch(batch, metrics=metrics)
         if processed:
             # Save WITHOUT audio generation (pass None for audio_gen)
             save_result = save_to_db(
@@ -186,6 +188,7 @@ def _ingest_cycle() -> int:
             )
             total_posts_sent = save_result.posts_count
             articles_saved += save_result.articles_saved
+            metrics.articles_saved += save_result.articles_saved
             logger.info(
                 "Saved %d articles from batch. Social posts sent so far: %d",
                 save_result.articles_saved,
@@ -202,6 +205,23 @@ def _ingest_cycle() -> int:
     logger.info("Running deduplication before audio generation...")
     remove_duplicates(seq_threshold=0.8, word_threshold=0.6)
     return articles_saved
+
+
+def main():
+    """Record one best-effort summary, including partial counts on failure."""
+    metrics = FetcherCycleMetrics()
+    try:
+        _run_cycle(metrics)
+        metrics.status = "COMPLETED"
+    except (Exception, KeyboardInterrupt) as exc:
+        metrics.status = "FAILED"
+        metrics.error_text = type(exc).__name__
+        raise
+    finally:
+        try:
+            record_fetcher_cycle(metrics)
+        except Exception as exc:
+            logger.error("Failed to persist fetcher cycle metrics (%s)", type(exc).__name__)
 
 
 def main_loop():
