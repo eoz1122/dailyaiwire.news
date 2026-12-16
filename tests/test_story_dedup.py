@@ -2,7 +2,7 @@ import sqlite3
 
 import pytest
 
-from services.story_dedup import likely_same_story
+from services.story_dedup import has_distinct_development, likely_same_story
 
 
 ORIGINAL = "Meta's Muse AI Agent Allegedly Leaks User Address, Undermines Sales"
@@ -155,6 +155,103 @@ def test_related_development_is_not_duplicate(candidate):
 
 def test_numeric_versions_remain_distinct():
     assert not likely_same_story("OpenAI launches GPT 6", "OpenAI launches GPT 5")
+
+
+@pytest.mark.parametrize("other", [
+    "OpenAI and Google announce data center partnership",
+    "OpenAI and Microsoft and Google announce data center partnership",
+    "Google and Microsoft announce data center partnership",
+])
+def test_changed_partners_are_not_the_same_announcement(other):
+    original = "OpenAI and Microsoft announce data center partnership"
+    for left, right in [(original, other), (other, original)]:
+        assert has_distinct_development(left, right)
+        assert not likely_same_story(left, right)
+
+
+def test_joint_announcements_can_include_new_partners_outside_the_known_list():
+    original = "OpenAI and Northwind announce data center partnership"
+    other = "OpenAI and Contoso announce data center partnership"
+    assert has_distinct_development(original, other)
+    assert not likely_same_story(original, other)
+    assert likely_same_story(original, "Northwind and OpenAI announce data center partnership")
+
+
+@pytest.mark.parametrize("other", [
+    "Microsoft and OpenAI announce data center partnership",
+    "OpenAI and Microsoft announce data center partnership while Google expands",
+])
+def test_partner_order_and_rival_context_do_not_change_partnership(other):
+    original = "OpenAI and Microsoft announce data center partnership"
+    assert not has_distinct_development(original, other)
+    assert likely_same_story(original, other)
+    assert likely_same_story(other, original)
+
+
+@pytest.mark.parametrize("suffix", [
+    " in 2026", " (2026)", " on 2026-12-17", " on December 17, 2026", " on 17 Dec 2026",
+])
+def test_calendar_metadata_does_not_change_model_release(suffix):
+    original = "OpenAI launches GPT 5"
+    dated = original + suffix
+    for left, right in [(original, dated), (dated, original)]:
+        assert not has_distinct_development(left, right)
+        assert likely_same_story(left, right)
+
+
+@pytest.mark.parametrize("label", ["2026-12-17: ", "December 17, 2026: ", "In 2026, "])
+def test_dated_prefix_keeps_same_release(label):
+    original = "OpenAI launches GPT 5"
+    assert likely_same_story(original, label + original)
+    assert likely_same_story(label + original, original)
+
+
+@pytest.mark.parametrize("model, successor", [
+    ("GPT-5.1", "GPT-5.2"), ("Gemini 2.5", "Gemini 2.6"),
+    ("Llama 3.1", "Llama 3.11"), ("SDK v2", "SDK v3"),
+    ("GPT-5.1", "GPT-1.5"),
+])
+def test_release_versions_stay_distinct_even_with_same_year(model, successor):
+    left = f"New {model} release arrives in 2026"
+    right = f"New {successor} release arrives in 2026"
+    assert has_distinct_development(left, right)
+    assert not likely_same_story(left, right)
+
+
+@pytest.mark.parametrize("original, updated", [
+    ("OpenAI raises $5 billion for new data centers", "OpenAI raises $6 billion for new data centers"),
+    ("Research bulletin 12", "Research bulletin 13"),
+])
+def test_changed_figures_in_identical_headlines_remain_distinct(original, updated):
+    assert has_distinct_development(original, updated)
+    assert not likely_same_story(original, updated)
+
+
+def test_change_of_calendar_label_is_not_a_change_of_figures():
+    original = "OpenAI launches GPT 5 in 2026"
+    updated = "OpenAI launches GPT 5 in 2027"
+    assert not has_distinct_development(original, updated)
+    assert likely_same_story(original, updated)
+
+
+def test_different_dates_inside_same_headline_are_not_release_versions():
+    left = "OpenAI launches GPT 5 on Dec 17 in Europe"
+    right = "OpenAI launches GPT 5 on Dec 18 in Europe"
+    assert not has_distinct_development(left, right)
+    assert likely_same_story(left, right)
+
+
+def test_partner_and_date_rules_reach_both_headline_filters():
+    from fetcher import sources
+
+    original = "OpenAI and Microsoft announce data center partnership"
+    partner = "OpenAI and Google announce data center partnership"
+    release = "OpenAI launches GPT 5"
+    dated = release + " in 2026"
+    rows = [{"title": title} for title in (original, partner, release, dated)]
+    assert sources._apply_deterministic_candidate_quality_gate(rows) == rows[:3]
+    assert not sources._is_duplicate_of_recent_title(partner, original)
+    assert sources._is_duplicate_of_recent_title(dated, release)
 
 
 def test_same_cycle_raw_headline_gate_blocks_cross_source_copy(monkeypatch):

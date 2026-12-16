@@ -27,6 +27,23 @@ _INTERNET_ACTIONS = {
     "cut", "cuts", "halt", "halts", "halted", "suspend", "suspends", "suspended",
 }
 _ORGANIZATIONS = {"anthropic", "openai", "google", "meta", "microsoft", "apple", "amazon", "deepseek", "alibaba"}
+_COMPARISON_CLAUSE_RE = re.compile(r"\b(?:while|whereas|unlike|contrasting|versus|vs)\b", re.I)
+_JOINT_ANNOUNCEMENT_RE = re.compile(
+    r"^([\w.-]+)\s+(?:and|&)\s+([\w.-]+)\s+(?:announce|launch|sign|form|unveil|partner)\b", re.I,
+)
+_FIGURE_RE = re.compile(r"\b\d+(?:[.,]\d+)*\b")
+_VERSION_RE = re.compile(
+    r"\b(?:gpt|gemini|claude|sonnet|opus|haiku|llama|deepseek|qwen|grok|mistral|model|version|v)"
+    r"[-\s]*v?(\d+(?:\.\d+)*[a-z]?)\b", re.I,
+)
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+          r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_CALENDAR_LABEL_RE = re.compile(
+    r"(?<!\S)(?:(?:in|on)\s+)?\(?(?:"
+    r"(?:19|20)\d{2}(?:[-/]\d{1,2}[-/]\d{1,2})?"
+    rf"|(?:{_MONTH}\s+\d{{1,2}}|\d{{1,2}}\s+{_MONTH})(?:,?\s+\d{{4}})?"
+    r")\)?[,:.!]?(?=\s|$)", re.I,
+)
 _EVENT_ANCHORS = {"leak", "breach", "internet_stop", "homicide"}
 _RETAILERS = r"walmart|amazon|shopify|ebay|etsy|target"
 _RETAIL_SUBJECT_RE = re.compile(rf"^({_RETAILERS})\b", re.IGNORECASE)
@@ -118,8 +135,18 @@ def _story_tokens(text: str) -> set[str]:
     }
 
 
-def _number_tokens(text: str) -> set[str]:
-    return {token for token in _TOKEN_RE.findall((text or "").lower()) if token.isdigit()}
+def _comparison_title(title: str) -> str:
+    """Ignore calendar labels without changing the displayed or stored headline."""
+    return " ".join(_CALENDAR_LABEL_RE.sub("", title or "").lower().split())
+
+
+def _primary_organizations(title: str) -> set[str]:
+    # A company mentioned in a comparison is not another partner in the announcement.
+    primary = _COMPARISON_CLAUSE_RE.split(title, maxsplit=1)[0]
+    joint = _JOINT_ANNOUNCEMENT_RE.match(primary)
+    if joint:
+        return set(joint.groups())
+    return _ORGANIZATIONS.intersection(_TOKEN_RE.findall(primary))
 
 
 def _retail_agent_adoption(title: str) -> str | None:
@@ -151,12 +178,12 @@ def _overlap(left: set[str], right: set[str]) -> tuple[int, float]:
 
 def has_distinct_development(candidate_title: str, published_title: str) -> bool:
     """Veto topic similarity when headlines explicitly describe different facts."""
-    if not candidate_title or not published_title:
+    return _distinct_development(_comparison_title(candidate_title), _comparison_title(published_title))
+
+
+def _distinct_development(candidate_title: str, published_title: str) -> bool:
+    if not candidate_title or not published_title or candidate_title == published_title:
         return False
-    candidate_numbers = _number_tokens(candidate_title)
-    published_numbers = _number_tokens(published_title)
-    if candidate_numbers and published_numbers and candidate_numbers != published_numbers:
-        return True
     candidate_action, published_action = candidate_title, published_title
     if _RETAIL_SUBJECT_RE.match(candidate_title) and _RETAIL_SUBJECT_RE.match(published_title):
         # Keep rival policy context out of the primary actor's action signature.
@@ -175,14 +202,22 @@ def has_distinct_development(candidate_title: str, published_title: str) -> bool
         for status in ({"no"}, {"plan", "plans", "planned", "planning"}, {"may", "might", "could"}):
             if bool(candidate_tokens & status) != bool(published_tokens & status):
                 return True
+    candidate_versions = set(_VERSION_RE.findall(candidate_action))
+    published_versions = set(_VERSION_RE.findall(published_action))
+    if candidate_versions and published_versions and candidate_versions != published_versions:
+        return True
+    # Keep numbered reports and changed amounts when only the figures differ.
+    if (candidate_action != published_action
+            and _FIGURE_RE.sub("#", candidate_action) == _FIGURE_RE.sub("#", published_action)):
+        return True
     if _development_signature(candidate_action) != _development_signature(published_action):
+        return True
+    candidate_orgs = _primary_organizations(candidate_action)
+    published_orgs = _primary_organizations(published_action)
+    if candidate_orgs and published_orgs and candidate_orgs != published_orgs:
         return True
     candidate_events = _event_tokens(candidate_title)
     published_events = _event_tokens(published_title)
-    candidate_orgs = candidate_events & _ORGANIZATIONS
-    published_orgs = published_events & _ORGANIZATIONS
-    if candidate_orgs and published_orgs and candidate_orgs.isdisjoint(published_orgs):
-        return True
     if "internet_stop" in candidate_events & published_events:
         candidate_scope = candidate_events & {"internal", "external"}
         published_scope = published_events & {"internal", "external"}
@@ -208,13 +243,13 @@ def likely_same_story(
     published_gist: str = "",
 ) -> bool:
     """Return True for strong same-event matches without an LLM or vector store."""
-    candidate_title = (candidate_title or "").strip()
-    published_title = (published_title or "").strip()
+    candidate_title = _comparison_title(candidate_title)
+    published_title = _comparison_title(published_title)
     if not candidate_title or not published_title:
         return False
 
     # A response to an incident is not another report of the original incident.
-    if has_distinct_development(candidate_title, published_title):
+    if _distinct_development(candidate_title, published_title):
         return False
 
     retail_event = _retail_agent_adoption(candidate_title)
