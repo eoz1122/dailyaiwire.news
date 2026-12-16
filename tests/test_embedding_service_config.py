@@ -57,6 +57,7 @@ def test_find_duplicates_filters_qdrant_to_recent_published_articles(tmp_path, m
         """
         CREATE TABLE articles (
             id INTEGER PRIMARY KEY,
+            title TEXT DEFAULT '',
             is_published INTEGER NOT NULL,
             published_at TEXT
         )
@@ -103,6 +104,7 @@ def test_find_duplicates_skips_vector_search_without_recent_articles(tmp_path, m
         """
         CREATE TABLE articles (
             id INTEGER PRIMARY KEY,
+            title TEXT DEFAULT '',
             is_published INTEGER NOT NULL,
             published_at TEXT
         )
@@ -139,6 +141,7 @@ def test_find_duplicates_embeds_the_same_fields_as_article_indexing(tmp_path, mo
         """
         CREATE TABLE articles (
             id INTEGER PRIMARY KEY,
+            title TEXT DEFAULT '',
             is_published INTEGER NOT NULL,
             published_at TEXT
         )

@@ -299,14 +299,16 @@ def update_last_scan_timestamp(ts: datetime):
     conn.close()
 
 
-def get_recent_published_titles(hours=36) -> List[str]:
-    """Retrieves titles of articles published in the last X hours for deduplication."""
-    target_time = datetime.utcnow() - timedelta(hours=hours)
+def get_recent_published_titles(hours=72) -> List[str]:
+    """Include scheduled stories to avoid reingesting them before their release."""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT title FROM articles WHERE published_at > ? ORDER BY published_at DESC",
-        (target_time.isoformat(),),
+        """SELECT title FROM articles
+           WHERE is_published = 1 AND title IS NOT NULL AND trim(title) != ''
+             AND datetime(published_at) >= datetime('now', ?)
+           ORDER BY datetime(published_at) DESC""",
+        (f"-{int(hours)} hours",),
     )
     titles = [row[0] for row in cursor.fetchall()]
     conn.close()
