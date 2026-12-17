@@ -17,7 +17,7 @@ import ai_config
 from fetcher.content import extract_content
 from fetcher.spam import is_spam_source
 from fetcher.db_init import log_processing_attempt
-from services.ai_gateway import AIGateway
+from services.ai_gateway import AIGateway, log_budget_usage
 from services.ai_schemas import ArticleAnalysis, ArticleTriageDecision
 from services.commercial_screen import screen_rejection
 
@@ -126,21 +126,24 @@ def _triage_batch(records: List[Dict]) -> List[Dict]:
 
     triage_input = [record["triage_input"] for record in records]
     prompt = build_article_triage_prompt(triage_input)
-    estimated_tokens = len(prompt) // 4 + 400
-    if not budget.can_make_request(estimated_tokens):
-        logger.warning("Skipping article triage due to budget gate.")
-        return records
-
-    triage_gateway = AIGateway(
-        model_name=ai_config.ROUTINE_MODEL,
-        generation_config={"response_mime_type": "application/json", "temperature": 0},
-        thinking_budget=ai_config.ROUTINE_THINKING_BUDGET,
-        logger_name='fetcher.ai',
-    )
+    model_name = ai_config.ROUTINE_MODEL
+    triage_gateway = None
 
     try:
         triage_prompt = prompt
         for mapping_attempt in range(2):
+            if not budget.can_make_request(
+                len(triage_prompt) // 4, estimated_output_tokens=400, model_name=model_name,
+            ):
+                logger.warning("Skipping article triage due to budget gate.")
+                return records
+            if triage_gateway is None:
+                triage_gateway = AIGateway(
+                    model_name=model_name,
+                    generation_config={"response_mime_type": "application/json", "temperature": 0},
+                    thinking_budget=ai_config.ROUTINE_THINKING_BUDGET,
+                    logger_name='fetcher.ai',
+                )
             validated, response = triage_gateway.generate_structured(
                 triage_prompt,
                 List[ArticleTriageDecision],
@@ -149,10 +152,7 @@ def _triage_batch(records: List[Dict]) -> List[Dict]:
                 request_options={'timeout': 180},
             )
 
-            if hasattr(response, 'usage_metadata'):
-                input_tokens = getattr(response.usage_metadata, 'prompt_token_count', 0)
-                output_tokens = getattr(response.usage_metadata, 'candidates_token_count', 0)
-                budget.log_request(input_tokens, output_tokens, category="Article Triage")
+            log_budget_usage(budget, response, category="Article Triage", model_name=model_name)
 
             try:
                 _validate_triage_batch_ids(validated, records)
@@ -334,28 +334,29 @@ def process_batch(batch: List[Dict], *, metrics=None):
             f"SOURCE CONTENT: {record['analysis_context']}"
         )
 
-    gateway = AIGateway(
-        model_name=model_name,
-        system_instruction=ai_config.get_system_instruction("Strategist"),
-        generation_config=ai_config.GENERATION_CONFIG,
-        thinking_budget=ai_config.ARTICLE_THINKING_BUDGET,
-        logger_name='fetcher.ai',
-    )
+    gateway = None
 
     batch_input = [record["analysis_input"] for record in prepared_records]
     prompt = build_article_analysis_prompt(batch_input)
 
     try:
-        # Budget check before making API call
-        estimated_tokens = len(prompt) // 4 + 2000
-        if not budget.can_make_request(estimated_tokens):
-            logger.warning("Skipping batch due to budget cap. Run will resume next month.")
-            return []
-
         # Retry logic for quota issues (429)
         analysis_prompt = prompt
         mapping_retries = 0
         for attempt in range(5):
+            if not budget.can_make_request(
+                len(analysis_prompt) // 4, estimated_output_tokens=2000, model_name=model_name,
+            ):
+                logger.warning("Skipping batch due to budget cap.")
+                return []
+            if gateway is None:
+                gateway = AIGateway(
+                    model_name=model_name,
+                    system_instruction=ai_config.get_system_instruction("Strategist"),
+                    generation_config=ai_config.GENERATION_CONFIG,
+                    thinking_budget=ai_config.ARTICLE_THINKING_BUDGET,
+                    logger_name='fetcher.ai',
+                )
             try:
                 validated, response = gateway.generate_structured(
                     analysis_prompt,
@@ -365,11 +366,7 @@ def process_batch(batch: List[Dict], *, metrics=None):
                     request_options={'timeout': 600}
                 )
 
-                # Log token usage for budget tracking
-                if hasattr(response, 'usage_metadata'):
-                    input_tokens = getattr(response.usage_metadata, 'prompt_token_count', 0)
-                    output_tokens = getattr(response.usage_metadata, 'candidates_token_count', 0)
-                    budget.log_request(input_tokens, output_tokens, category="Article Analysis")
+                log_budget_usage(budget, response, category="Article Analysis", model_name=model_name)
 
                 _validate_analysis_batch_ids(validated, len(prepared_records))
                 processed = [art.model_dump() for art in validated]

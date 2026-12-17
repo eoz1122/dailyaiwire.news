@@ -57,7 +57,7 @@ def cycle(monkeypatch, tmp_path):
         monkeypatch.setattr(ai_processor, "log_processing_attempt", lambda *args, **kw: None)
         monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_RESEARCH_ENABLED", False)
         monkeypatch.setattr(ai_processor, "_triage_batch", lambda rows: rows[:1])
-        monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimate: True)
+        monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimate, **kwargs: True)
         article = SimpleNamespace(batch_id=0, model_dump=lambda: {"batch_id": 0, "status": "SUCCESS"})
         gateway = SimpleNamespace(generate_structured=lambda *args, **kw: ([article], None))
         monkeypatch.setattr(ai_processor, "AIGateway", lambda **kw: gateway)

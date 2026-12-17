@@ -9,7 +9,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ai_config
 from budget_tracker import BudgetTracker
 from logging_config import setup_logging
-from services.ai_gateway import AIGateway
+from services.ai_gateway import AIGateway, log_budget_usage
 from services.ai_schemas import ProposalDraft
 
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "news.db")
@@ -38,7 +38,9 @@ class ProposalAgent:
             return None
 
         # 1. Budget Check
-        if not budget.can_make_request(estimated_tokens=300):
+        if not budget.can_make_request(
+            estimated_tokens=600, estimated_output_tokens=300, model_name=self.model_name,
+        ):
             logger.info("💰 Budget Guard: Skipping Proposal Generation for lead %d.", lead_id)
             return None
 
@@ -86,12 +88,7 @@ class ProposalAgent:
                 prompt_type="proposal_generation",
             )
 
-            if hasattr(response, 'usage_metadata'):
-                budget.log_request(
-                    getattr(response.usage_metadata, 'prompt_token_count', 0),
-                    getattr(response.usage_metadata, 'candidates_token_count', 0),
-                    category="Proposal Gen"
-                )
+            log_budget_usage(budget, response, category="Proposal Gen", model_name=self.model_name)
 
             import json
             return json.dumps(draft.model_dump())

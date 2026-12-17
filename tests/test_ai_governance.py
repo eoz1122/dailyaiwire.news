@@ -4,6 +4,7 @@ import sys
 from datetime import datetime, timedelta
 from types import ModuleType
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -297,6 +298,80 @@ def _ensure_blog_posts_table():
     conn.close()
 
 
+def test_lead_budget_uses_routine_model_and_split_estimates(monkeypatch):
+    module = lead_extractor_module
+    gateway = Mock()
+    gateway.generate_structured.return_value = (
+        LeadExtractionResult(company_name="Synthetic", email="test@example.invalid", confidence=90,
+                             product_value="MID_VALUE", reason="Synthetic"),
+        _FakeResponse("{}"),
+    )
+    budget = Mock()
+    budget.can_make_request.return_value = True
+    monkeypatch.setattr(module, "budget", budget)
+    monkeypatch.setattr(module, "AIGateway", lambda **kwargs: gateway)
+    monkeypatch.setattr(module, "fetch_public_html", lambda url: "Request our media kit")
+    monkeypatch.setattr(module.trafilatura, "extract", lambda text: text)
+    agent = module.LeadExtractor()
+    monkeypatch.setattr(agent, "_save_lead", Mock())
+    agent.extract_and_log("https://example.invalid", "Synthetic")
+    budget.can_make_request.assert_called_once_with(
+        estimated_tokens=1200, estimated_output_tokens=500, model_name=ai_config.ROUTINE_MODEL,
+    )
+    budget.log_request.assert_called_once_with(
+        10, 5, category="Lead Extraction", model_name=ai_config.ROUTINE_MODEL,
+        thoughts_tokens=20, cached_input_tokens=4,
+    )
+
+
+def test_headline_estimate_and_fallback_ledger_use_actual_usage(monkeypatch, tmp_path):
+    from budget_tracker import BudgetTracker
+    from fetcher import sources
+    from services.ai_costs import estimate_gemini_cost
+
+    budget = BudgetTracker(budget_file=str(tmp_path / "synthetic.json"))
+    check = Mock(return_value=True)
+    monkeypatch.setattr(budget, "can_make_request", check)
+    monkeypatch.setattr(sources, "budget", budget)
+    monkeypatch.setattr(ai_config, "ROUTINE_MODEL", "gemini-2.5-flash-lite")
+    gateway = Mock()
+    gateway.generate_text.return_value = ("0,1", _FakeResponse("0,1"))
+    monkeypatch.setattr(sources, "AIGateway", lambda **kwargs: gateway)
+    rows = [{"title": f"Test model v{i}"} for i in range(7)]
+    assert sources.filter_high_signal_headlines(rows) == rows[:2]
+    check.assert_called_once_with(
+        len(gateway.generate_text.call_args.args[0]) // 4, estimated_output_tokens=500,
+        model_name=ai_config.ROUTINE_MODEL,
+    )
+    expected = estimate_gemini_cost(ai_config.ROUTINE_MODEL, prompt_tokens=10, output_tokens=5,
+                                    thoughts_tokens=20, cached_input_tokens=4)
+    assert budget.data["requests"] == 1
+    assert budget.data["tokens_used"] == 35
+    assert budget.data["breakdown"] == {"Headline Filter": pytest.approx(expected)}
+    assert budget.data["total_spent"] == pytest.approx(expected)
+
+
+def test_fallback_ledger_failure_never_repeats_analysis(monkeypatch, caplog):
+    budget = Mock()
+    budget.can_make_request.return_value = True
+    budget.log_request.side_effect = OSError("private ledger details")
+    gateway = Mock()
+    article = SimpleNamespace(batch_id=0, model_dump=lambda: {"batch_id": 0, "status": "SUCCESS"})
+    gateway.generate_structured.return_value = ([article], _FakeResponse("{}"))
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic")
+    monkeypatch.setattr(ai_processor, "budget", budget)
+    monkeypatch.setattr(ai_processor, "AIGateway", lambda **kw: gateway)
+    monkeypatch.setattr(ai_processor, "is_spam_source", lambda *args: False)
+    monkeypatch.setattr(lead_extractor_module, "LeadExtractor", object)
+    monkeypatch.setattr(ai_config, "ARTICLE_RESEARCH_ENABLED", False)
+    monkeypatch.setattr(ai_processor, "time", SimpleNamespace(sleep=lambda _: None))
+    result = ai_processor.process_batch([{"title": "Synthetic", "link": "https://example.invalid",
+                                          "pre_extracted_content": "Local synthetic article. " * 10}])
+    gateway.generate_structured.assert_called_once()
+    assert len(result) == 1
+    assert "OSError" in caplog.text and "private ledger details" not in caplog.text
+
+
 def test_proposal_agent_uses_gateway_with_routine_settings(monkeypatch):
     import services.proposal_agent as proposal_agent_module
 
@@ -327,7 +402,8 @@ def test_proposal_agent_uses_gateway_with_routine_settings(monkeypatch):
     conn.close()
 
     calls = {}
-    budget_logs = []
+    budget = Mock()
+    budget.can_make_request.return_value = True
 
     class FakeGateway:
         def __init__(self, model_name, *, system_instruction=None, generation_config=None, thinking_budget=None, logger_name=None):
@@ -359,18 +435,7 @@ def test_proposal_agent_uses_gateway_with_routine_settings(monkeypatch):
 
     monkeypatch.setattr(proposal_agent_module, "AIGateway", FakeGateway)
     monkeypatch.setattr(proposal_agent_module, "DB_PATH", db.DB_PATH)
-    monkeypatch.setattr(proposal_agent_module.budget, "can_make_request", lambda estimated_tokens=0: True)
-    monkeypatch.setattr(
-        proposal_agent_module.budget,
-        "log_request",
-        lambda input_tokens, output_tokens, category="": budget_logs.append(
-            {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "category": category,
-            }
-        ),
-    )
+    monkeypatch.setattr(proposal_agent_module, "budget", budget)
 
     agent = proposal_agent_module.ProposalAgent()
     draft_json = agent.generate_pitch(lead_id)
@@ -383,9 +448,13 @@ def test_proposal_agent_uses_gateway_with_routine_settings(monkeypatch):
     assert calls["generate"]["prompt_type"] == "proposal_generation"
     assert "Example Lead" in calls["generate"]["prompt"]
     assert draft_json == '{"subject": "Sharp Subject", "body_html": "<p>Body</p>"}'
-    assert budget_logs == [
-        {"input_tokens": 12, "output_tokens": 8, "category": "Proposal Gen"}
-    ]
+    budget.can_make_request.assert_called_once_with(
+        estimated_tokens=600, estimated_output_tokens=300, model_name=ai_config.ROUTINE_MODEL,
+    )
+    budget.log_request.assert_called_once_with(
+        12, 8, category="Proposal Gen", model_name=ai_config.ROUTINE_MODEL,
+        thoughts_tokens=0, cached_input_tokens=0,
+    )
 
 
 def test_weekly_curator_uses_gateway_and_absolute_db_path(monkeypatch):
@@ -416,7 +485,7 @@ def test_weekly_curator_uses_gateway_and_absolute_db_path(monkeypatch):
     conn.close()
 
     calls = {}
-    budget_logs = []
+    budget = Mock()
 
     class FakeGateway:
         def __init__(self, model_name, *, system_instruction=None, generation_config=None, thinking_budget=None, logger_name=None):
@@ -464,23 +533,16 @@ def test_weekly_curator_uses_gateway_and_absolute_db_path(monkeypatch):
                     usage_metadata=SimpleNamespace(
                         prompt_token_count=21,
                         candidates_token_count=9,
+                        thoughts_token_count=7,
+                        cached_content_token_count=3,
                     )
                 ),
             )
 
-    class FakeBudget:
-        def log_request(self, input_tokens, output_tokens, category=""):
-            budget_logs.append(
-                {
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "category": category,
-                }
-            )
 
     monkeypatch.setattr(weekly_curator, "AIGateway", FakeGateway)
     monkeypatch.setattr(weekly_curator, "DB_PATH", db.DB_PATH)
-    monkeypatch.setattr("budget_tracker.BudgetTracker", lambda: FakeBudget())
+    monkeypatch.setattr("budget_tracker.BudgetTracker", lambda: budget)
 
     weekly_curator.generate_newsletter_draft()
 
@@ -494,9 +556,10 @@ def test_weekly_curator_uses_gateway_and_absolute_db_path(monkeypatch):
     assert "underscores" in calls["generate"]["prompt"].lower()
     assert calls["init"]["logger_name"] == "weekly_curator"
     assert calls["init"]["generation_config"] == {"response_mime_type": "application/json"}
-    assert budget_logs == [
-        {"input_tokens": 21, "output_tokens": 9, "category": "Weekly Digest"}
-    ]
+    budget.log_request.assert_called_once_with(
+        21, 9, category="Weekly Digest", model_name=ai_config.DEFAULT_MODEL,
+        thoughts_tokens=7, cached_input_tokens=3,
+    )
     conn = sqlite3.connect(db.DB_PATH)
     seeded_article = conn.execute(
         "SELECT id FROM articles WHERE slug = ?",
@@ -537,7 +600,7 @@ def test_opinion_generator_uses_gateway_and_absolute_db_path(monkeypatch):
     conn.close()
 
     calls = {}
-    budget_logs = []
+    budget = Mock()
 
     class FakeGateway:
         def __init__(self, model_name, *, system_instruction=None, generation_config=None, thinking_budget=None, logger_name=None):
@@ -571,23 +634,16 @@ def test_opinion_generator_uses_gateway_and_absolute_db_path(monkeypatch):
                     usage_metadata=SimpleNamespace(
                         prompt_token_count=34,
                         candidates_token_count=13,
+                        thoughts_token_count=5,
+                        cached_input_token_count=8,
                     )
                 ),
             )
 
-    class FakeBudget:
-        def log_request(self, input_tokens, output_tokens, category=""):
-            budget_logs.append(
-                {
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "category": category,
-                }
-            )
 
     monkeypatch.setattr(opinion_generator, "AIGateway", FakeGateway)
     monkeypatch.setattr(opinion_generator, "DB_PATH", db.DB_PATH)
-    monkeypatch.setattr("budget_tracker.BudgetTracker", lambda: FakeBudget())
+    monkeypatch.setattr("budget_tracker.BudgetTracker", lambda: budget)
 
     opinion_generator.generate_opinion_piece()
 
@@ -596,9 +652,10 @@ def test_opinion_generator_uses_gateway_and_absolute_db_path(monkeypatch):
     assert calls["generate"]["generation_config"] == {"temperature": 0.7}
     assert "Opinion Gateway Test" in calls["generate"]["prompt"]
     assert calls["init"]["logger_name"] == "opinion_generator"
-    assert budget_logs == [
-        {"input_tokens": 34, "output_tokens": 13, "category": "Opinion Piece"}
-    ]
+    budget.log_request.assert_called_once_with(
+        34, 13, category="Opinion Piece", model_name=ai_config.DEFAULT_MODEL,
+        thoughts_tokens=5, cached_input_tokens=8,
+    )
     conn = sqlite3.connect(db.DB_PATH)
     seeded_article = conn.execute(
         "SELECT id FROM articles WHERE slug = ?",
@@ -687,7 +744,7 @@ def test_process_batch_does_not_mark_sent_to_api_before_validation(monkeypatch):
     monkeypatch.setattr(ai_processor, "AIGateway", FakeGateway)
     monkeypatch.setattr(ai_processor, "extract_content", lambda url: ("x" * 1000, "", ""))
     monkeypatch.setattr(ai_processor, "is_spam_source", lambda link, title: False)
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
+    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens, **kw: True)
     monkeypatch.setattr(ai_processor.budget, "log_request", lambda *args, **kwargs: None)
     monkeypatch.setattr(ai_processor, "log_processing_attempt", lambda url, status="PROCESSING": recorded_statuses.append(status))
     monkeypatch.setattr(lead_extractor_module, "LeadExtractor", FakeLeadExtractor)
@@ -739,7 +796,7 @@ def test_process_batch_truncates_article_source_context(monkeypatch):
     monkeypatch.setattr(ai_processor, "AIGateway", FakeGateway)
     monkeypatch.setattr(ai_processor, "extract_content", lambda url: ("A" * 1000, "", ""))
     monkeypatch.setattr(ai_processor, "is_spam_source", lambda link, title: False)
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
+    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens, **kw: True)
     monkeypatch.setattr(ai_processor.budget, "log_request", lambda *args, **kwargs: None)
     monkeypatch.setattr(lead_extractor_module, "LeadExtractor", FakeLeadExtractor)
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_SOURCE_CHAR_LIMIT", 180)
@@ -800,7 +857,7 @@ def test_process_batch_skips_deep_research_by_default(monkeypatch):
     monkeypatch.setattr(ai_processor, "AIGateway", FakeGateway)
     monkeypatch.setattr(ai_processor, "extract_content", lambda url: ("B" * 1000, "", ""))
     monkeypatch.setattr(ai_processor, "is_spam_source", lambda link, title: False)
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
+    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens, **kw: True)
     monkeypatch.setattr(ai_processor.budget, "log_request", lambda *args, **kwargs: None)
     monkeypatch.setattr(lead_extractor_module, "LeadExtractor", FakeLeadExtractor)
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_RESEARCH_ENABLED", False)
@@ -893,7 +950,8 @@ def test_process_batch_triage_blocks_low_signal_articles_before_full_analysis(mo
         def extract_and_log(self, *args, **kwargs):
             return None
 
-    budget_logs = []
+    budget = Mock()
+    budget.can_make_request.return_value = True
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(ai_processor, "AIGateway", FakeGateway)
     monkeypatch.setattr(
@@ -907,12 +965,7 @@ def test_process_batch_triage_blocks_low_signal_articles_before_full_analysis(mo
         "log_processing_attempt",
         lambda url, status="PROCESSING": processing_attempts.append((url, status)),
     )
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
-    monkeypatch.setattr(
-        ai_processor.budget,
-        "log_request",
-        lambda input_tokens, output_tokens, category="": budget_logs.append((category, input_tokens, output_tokens)),
-    )
+    monkeypatch.setattr(ai_processor, "budget", budget)
     monkeypatch.setattr(lead_extractor_module, "LeadExtractor", FakeLeadExtractor)
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_TRIAGE_ENABLED", True)
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_TRIAGE_CHAR_LIMIT", 400)
@@ -926,8 +979,14 @@ def test_process_batch_triage_blocks_low_signal_articles_before_full_analysis(mo
     assert [prompt_type for prompt_type, _ in structured_prompts] == ["article_triage", "article_analysis"]
     assert calls[0] == ai_processor.ai_config.ROUTINE_MODEL
     assert calls[1] == ai_processor.ai_config.DEFAULT_MODEL
-    assert any(category == "Article Triage" for category, *_ in budget_logs)
-    assert any(category == "Article Analysis" for category, *_ in budget_logs)
+    assert budget.can_make_request.call_args_list == [
+        call(len(structured_prompts[0][1]) // 4, estimated_output_tokens=400, model_name=calls[0]),
+        call(len(structured_prompts[1][1]) // 4, estimated_output_tokens=2000, model_name=calls[1]),
+    ]
+    assert budget.log_request.call_args_list == [
+        call(10, 5, category="Article Triage", model_name=calls[0], thoughts_tokens=20, cached_input_tokens=4),
+        call(10, 5, category="Article Analysis", model_name=calls[1], thoughts_tokens=20, cached_input_tokens=4),
+    ]
     assert processing_attempts == [("https://example.com/2", "TRIAGE_BLOCKED")]
 
 
@@ -973,8 +1032,9 @@ def test_triage_retries_omitted_decisions_before_filtering(monkeypatch):
 
     monkeypatch.setattr(ai_processor, "AIGateway", FakeGateway)
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_TRIAGE_ENABLED", True)
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
-    monkeypatch.setattr(ai_processor.budget, "log_request", lambda *args, **kwargs: None)
+    budget = Mock()
+    budget.can_make_request.return_value = True
+    monkeypatch.setattr(ai_processor, "budget", budget)
     monkeypatch.setattr(
         ai_processor,
         "log_processing_attempt",
@@ -984,6 +1044,11 @@ def test_triage_retries_omitted_decisions_before_filtering(monkeypatch):
     result = ai_processor._triage_batch(records)
 
     assert len(triage_prompts) == 2
+    assert budget.can_make_request.call_args_list == [
+        call(len(prompt) // 4, estimated_output_tokens=400, model_name=ai_config.ROUTINE_MODEL)
+        for prompt in triage_prompts
+    ]
+    assert budget.log_request.call_count == 2
     assert "CRITICAL CORRECTION" in triage_prompts[1]
     assert [record["batch_id"] for record in result] == [2]
     assert processing_attempts == [
@@ -1025,7 +1090,7 @@ def test_triage_falls_back_after_two_invalid_decision_sets(monkeypatch):
 
     monkeypatch.setattr(ai_processor, "AIGateway", FakeGateway)
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_TRIAGE_ENABLED", True)
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
+    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens, **kw: True)
     monkeypatch.setattr(ai_processor.budget, "log_request", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         ai_processor,
@@ -1107,8 +1172,9 @@ def test_process_batch_retries_duplicate_analysis_ids_and_restores_source_batch_
         lambda url: (f"Source material for {url}. " * 30, "", ""),
     )
     monkeypatch.setattr(ai_processor, "is_spam_source", lambda link, title: False)
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
-    monkeypatch.setattr(ai_processor.budget, "log_request", lambda *args, **kwargs: None)
+    budget = Mock()
+    budget.can_make_request.return_value = True
+    monkeypatch.setattr(ai_processor, "budget", budget)
     monkeypatch.setattr(
         lead_extractor_module,
         "LeadExtractor",
@@ -1126,6 +1192,11 @@ def test_process_batch_retries_duplicate_analysis_ids_and_restores_source_batch_
     )
 
     assert len(analysis_calls) == 2
+    assert budget.can_make_request.call_args_list[1:] == [
+        call(len(prompt) // 4, estimated_output_tokens=2000, model_name=ai_config.DEFAULT_MODEL)
+        for prompt in analysis_calls
+    ]
+    assert budget.log_request.call_count == 3
     assert (metrics.content_prepared, metrics.triage_kept, metrics.analysis_returned) == (3, 2, 2)
     assert "ARTICLE ID: 0" in analysis_calls[0]
     assert "ARTICLE ID: 1" in analysis_calls[0]
@@ -1171,7 +1242,7 @@ def test_process_batch_records_insufficient_analysis_without_marking_success(mon
     monkeypatch.setattr(ai_processor, "AIGateway", FakeGateway)
     monkeypatch.setattr(ai_processor, "extract_content", lambda url: ("x" * 1000, "", ""))
     monkeypatch.setattr(ai_processor, "is_spam_source", lambda link, title: False)
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
+    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens, **kw: True)
     monkeypatch.setattr(ai_processor.budget, "log_request", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         ai_processor,
@@ -1249,7 +1320,7 @@ def test_process_batch_triage_failure_falls_back_to_full_analysis(monkeypatch):
     monkeypatch.setattr(ai_processor, "AIGateway", FakeGateway)
     monkeypatch.setattr(ai_processor, "extract_content", lambda url: ("x" * 1000, "", ""))
     monkeypatch.setattr(ai_processor, "is_spam_source", lambda link, title: False)
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens: True)
+    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda estimated_tokens, **kw: True)
     monkeypatch.setattr(ai_processor.budget, "log_request", lambda *args, **kwargs: None)
     monkeypatch.setattr(lead_extractor_module, "LeadExtractor", FakeLeadExtractor)
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_TRIAGE_ENABLED", True)

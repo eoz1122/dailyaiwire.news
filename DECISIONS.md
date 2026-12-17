@@ -1,6 +1,22 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-17T01:20:14+01:00 - R8 model-aware cost accounting
+
+Estimate input and output separately for the selected model in headline
+filtering, triage, article analysis, lead extraction and proposals. Recheck
+triage and analysis on each attempt using the current prompt. The shared
+gateway still enforces the same spending caps. Pricing and models are unchanged.
+
+Use the gateway token breakdown for the fallback ledger in those five tasks,
+weekly curation and opinion generation. Include thinking and cached input
+without counting cached tokens twice. These are estimates, not invoices.
+A failed fallback write must not trigger another paid generation. Log the
+failure type without including the response or exception details.
+
+Local rollback: revert this commit to restore b8b66a5. No schema migration
+or historical usage changes are needed.
+
 ## 2026-12-17T00:05:48+01:00 - R8 partner and release matching
 
 Compare primary actor sets, not just the presence of one shared company.

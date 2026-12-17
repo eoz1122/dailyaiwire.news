@@ -14,7 +14,7 @@ from services.public_fetch import fetch_public_html
 from logging_config import setup_logging
 
 import db
-from services.ai_gateway import AIGateway
+from services.ai_gateway import AIGateway, log_budget_usage
 from services.ai_schemas import LeadExtractionResult
 import ai_config
 
@@ -71,7 +71,9 @@ class LeadExtractor:
         Main pipeline: Fetch -> Filter -> LLM Extract -> Save to DB
         """
         # 1. Check Budget & Safety
-        if not budget.can_make_request(estimated_tokens=500):
+        if not budget.can_make_request(
+            estimated_tokens=1200, estimated_output_tokens=500, model_name=self.model_name,
+        ):
             logger.info("💰 Budget Guard: Skipping Lead Extraction.")
             return
 
@@ -119,13 +121,7 @@ class LeadExtractor:
                 prompt_type="lead_extraction",
             )
             
-            # Log Cost
-            if hasattr(response, 'usage_metadata'):
-                budget.log_request(
-                    getattr(response.usage_metadata, 'prompt_token_count', 0),
-                    getattr(response.usage_metadata, 'candidates_token_count', 0),
-                    category="Lead Extraction"
-                )
+            log_budget_usage(budget, response, category="Lead Extraction", model_name=self.model_name)
 
             email = data.email
             company = data.company_name

@@ -71,6 +71,24 @@ def _extract_usage_counts(response: Any) -> dict[str, Optional[int]]:
     }
 
 
+def log_budget_usage(budget, response, *, model_name: str, category: str) -> None:
+    """Mirror gateway usage in the fallback ledger without retrying a paid response."""
+    if getattr(response, "usage_metadata", None) is None:
+        return
+    try:
+        counts = _extract_usage_counts(response)
+        budget.log_request(
+            counts["prompt_tokens"],
+            counts["output_tokens"],
+            category=category,
+            model_name=model_name,
+            thoughts_tokens=counts["thoughts_tokens"],
+            cached_input_tokens=counts["cached_input_tokens"],
+        )
+    except Exception as exc:
+        logger.warning("Fallback budget logging failed for %s (%s)", category, type(exc).__name__)
+
+
 def _write_ai_log_fallback(
     *,
     model_name: str,
