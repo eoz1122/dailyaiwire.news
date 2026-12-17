@@ -14,6 +14,7 @@ from fetcher import ai_processor
 import remove_duplicates
 import services.lead_extractor as lead_extractor_module
 from services.ai_gateway import AIGateway, ensure_ai_logs_schema
+from services.ai_spend_guard import BudgetExhausted
 from services.ai_schemas import (
     ArticleTriageDecision,
     DuplicatePair,
@@ -299,6 +300,7 @@ def _ensure_blog_posts_table():
 
 
 def test_lead_budget_uses_routine_model_and_split_estimates(monkeypatch):
+    monkeypatch.setattr(ai_config, "ROUTINE_THINKING_BUDGET", 512)
     module = lead_extractor_module
     gateway = Mock()
     gateway.generate_structured.return_value = (
@@ -317,6 +319,7 @@ def test_lead_budget_uses_routine_model_and_split_estimates(monkeypatch):
     agent.extract_and_log("https://example.invalid", "Synthetic")
     budget.can_make_request.assert_called_once_with(
         estimated_tokens=1200, estimated_output_tokens=500, model_name=ai_config.ROUTINE_MODEL,
+        estimated_thoughts_tokens=512,
     )
     budget.log_request.assert_called_once_with(
         10, 5, category="Lead Extraction", model_name=ai_config.ROUTINE_MODEL,
@@ -334,6 +337,7 @@ def test_headline_estimate_and_fallback_ledger_use_actual_usage(monkeypatch, tmp
     monkeypatch.setattr(budget, "can_make_request", check)
     monkeypatch.setattr(sources, "budget", budget)
     monkeypatch.setattr(ai_config, "ROUTINE_MODEL", "gemini-2.5-flash-lite")
+    monkeypatch.setattr(ai_config, "ROUTINE_THINKING_BUDGET", -1)
     gateway = Mock()
     gateway.generate_text.return_value = ("0,1", _FakeResponse("0,1"))
     monkeypatch.setattr(sources, "AIGateway", lambda **kwargs: gateway)
@@ -341,6 +345,7 @@ def test_headline_estimate_and_fallback_ledger_use_actual_usage(monkeypatch, tmp
     assert sources.filter_high_signal_headlines(rows) == rows[:2]
     check.assert_called_once_with(
         len(gateway.generate_text.call_args.args[0]) // 4, estimated_output_tokens=500,
+        estimated_thoughts_tokens=65_536,
         model_name=ai_config.ROUTINE_MODEL,
     )
     expected = estimate_gemini_cost(ai_config.ROUTINE_MODEL, prompt_tokens=10, output_tokens=5,
@@ -349,6 +354,60 @@ def test_headline_estimate_and_fallback_ledger_use_actual_usage(monkeypatch, tmp
     assert budget.data["tokens_used"] == 35
     assert budget.data["breakdown"] == {"Headline Filter": pytest.approx(expected)}
     assert budget.data["total_spent"] == pytest.approx(expected)
+
+
+@pytest.fixture
+def synthetic_batch(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic")
+    monkeypatch.setattr(ai_config, "ARTICLE_TRIAGE_ENABLED", True)
+    monkeypatch.setattr(ai_config, "ARTICLE_RESEARCH_ENABLED", False)
+    monkeypatch.setattr(ai_processor, "is_spam_source", lambda *_: False)
+    monkeypatch.setattr(lead_extractor_module, "LeadExtractor", Mock())
+    return [
+        {"title": f"Synthetic {i}", "link": f"https://example.invalid/{i}",
+         "pre_extracted_content": f"Local synthetic article {i}. " * 10}
+        for i in range(2)
+    ]
+
+
+@pytest.mark.parametrize("size,cap", [(1, 0.01), (2, 0.002)])
+def test_thinking_cost_stops_batch_before_gateway(monkeypatch, tmp_path, synthetic_batch, size, cap):
+    from budget_tracker import BudgetTracker
+
+    budget = BudgetTracker(budget_file=str(tmp_path / "synthetic.json"), daily_cap_usd=cap)
+    monkeypatch.setattr(ai_processor, "budget", budget)
+    monkeypatch.setattr(ai_config, "ARTICLE_THINKING_BUDGET", 10_000)
+    monkeypatch.setattr(ai_config, "ROUTINE_THINKING_BUDGET", 10_000)
+    gateway = Mock()
+    monkeypatch.setattr(ai_processor, "AIGateway", gateway)
+    monkeypatch.setattr(ai_processor.time, "sleep", Mock())
+    # One story skips triage. In either path the prompt and answer alone fit.
+    model = ai_config.DEFAULT_MODEL if size == 1 else ai_config.ROUTINE_MODEL
+    assert budget.can_make_request(5000, estimated_output_tokens=2000 if size == 1 else 400,
+                                   model_name=model)
+    check = Mock(wraps=budget.can_make_request)
+    monkeypatch.setattr(budget, "can_make_request", check)
+    assert ai_processor.process_batch(synthetic_batch[:size]) == []
+    check.assert_called_once()
+    gateway.assert_not_called()
+
+
+@pytest.mark.parametrize("size,stage", [(1, "article_analysis"), (2, "article_triage")])
+def test_spend_guard_denial_stops_without_retry_or_fallback(monkeypatch, synthetic_batch, size, stage):
+    budget = Mock()
+    budget.can_make_request.return_value = True
+    gateway = Mock()
+    gateway.generate_structured.side_effect = BudgetExhausted("insufficient allowance")
+    sleep = Mock()
+    monkeypatch.setattr(ai_processor, "budget", budget)
+    monkeypatch.setattr(ai_processor, "AIGateway", lambda **kw: gateway)
+    monkeypatch.setattr(ai_processor.time, "sleep", sleep)
+
+    assert ai_processor.process_batch(synthetic_batch[:size]) == []
+    gateway.generate_structured.assert_called_once()
+    assert gateway.generate_structured.call_args.kwargs["prompt_type"] == stage
+    sleep.assert_not_called()
+    budget.log_request.assert_not_called()
 
 
 def test_fallback_ledger_failure_never_repeats_analysis(monkeypatch, caplog):
@@ -375,6 +434,7 @@ def test_fallback_ledger_failure_never_repeats_analysis(monkeypatch, caplog):
 def test_proposal_agent_uses_gateway_with_routine_settings(monkeypatch):
     import services.proposal_agent as proposal_agent_module
 
+    monkeypatch.setattr(ai_config, "ROUTINE_THINKING_BUDGET", 768)
     _ensure_proposal_lead_columns()
     conn = sqlite3.connect(db.DB_PATH)
     conn.execute("DELETE FROM leads")
@@ -450,6 +510,7 @@ def test_proposal_agent_uses_gateway_with_routine_settings(monkeypatch):
     assert draft_json == '{"subject": "Sharp Subject", "body_html": "<p>Body</p>"}'
     budget.can_make_request.assert_called_once_with(
         estimated_tokens=600, estimated_output_tokens=300, model_name=ai_config.ROUTINE_MODEL,
+        estimated_thoughts_tokens=768,
     )
     budget.log_request.assert_called_once_with(
         12, 8, category="Proposal Gen", model_name=ai_config.ROUTINE_MODEL,
@@ -905,6 +966,8 @@ def test_article_triage_prompt_stays_compact_and_english_only():
 
 
 def test_process_batch_triage_blocks_low_signal_articles_before_full_analysis(monkeypatch):
+    monkeypatch.setattr(ai_config, "ROUTINE_THINKING_BUDGET", 0)
+    monkeypatch.setattr(ai_config, "ARTICLE_THINKING_BUDGET", 0)
     structured_prompts = []
     calls = []
     processing_attempts = []
@@ -980,8 +1043,10 @@ def test_process_batch_triage_blocks_low_signal_articles_before_full_analysis(mo
     assert calls[0] == ai_processor.ai_config.ROUTINE_MODEL
     assert calls[1] == ai_processor.ai_config.DEFAULT_MODEL
     assert budget.can_make_request.call_args_list == [
-        call(len(structured_prompts[0][1]) // 4, estimated_output_tokens=400, model_name=calls[0]),
-        call(len(structured_prompts[1][1]) // 4, estimated_output_tokens=2000, model_name=calls[1]),
+        call(len(structured_prompts[0][1]) // 4, estimated_output_tokens=400, model_name=calls[0],
+             estimated_thoughts_tokens=0),
+        call(len(structured_prompts[1][1]) // 4, estimated_output_tokens=2000, model_name=calls[1],
+             estimated_thoughts_tokens=0),
     ]
     assert budget.log_request.call_args_list == [
         call(10, 5, category="Article Triage", model_name=calls[0], thoughts_tokens=20, cached_input_tokens=4),
@@ -991,6 +1056,7 @@ def test_process_batch_triage_blocks_low_signal_articles_before_full_analysis(mo
 
 
 def test_triage_retries_omitted_decisions_before_filtering(monkeypatch):
+    monkeypatch.setattr(ai_config, "ROUTINE_THINKING_BUDGET", 1024)
     triage_prompts = []
     processing_attempts = []
 
@@ -1045,7 +1111,8 @@ def test_triage_retries_omitted_decisions_before_filtering(monkeypatch):
 
     assert len(triage_prompts) == 2
     assert budget.can_make_request.call_args_list == [
-        call(len(prompt) // 4, estimated_output_tokens=400, model_name=ai_config.ROUTINE_MODEL)
+        call(len(prompt) // 4, estimated_output_tokens=400, model_name=ai_config.ROUTINE_MODEL,
+             estimated_thoughts_tokens=1024)
         for prompt in triage_prompts
     ]
     assert budget.log_request.call_count == 2
@@ -1106,6 +1173,7 @@ def test_triage_falls_back_after_two_invalid_decision_sets(monkeypatch):
 
 
 def test_process_batch_retries_duplicate_analysis_ids_and_restores_source_batch_ids(monkeypatch):
+    monkeypatch.setattr(ai_config, "ARTICLE_THINKING_BUDGET", 2048)
     from services.fetcher_metrics import FetcherCycleMetrics
 
     metrics = FetcherCycleMetrics()
@@ -1193,7 +1261,8 @@ def test_process_batch_retries_duplicate_analysis_ids_and_restores_source_batch_
 
     assert len(analysis_calls) == 2
     assert budget.can_make_request.call_args_list[1:] == [
-        call(len(prompt) // 4, estimated_output_tokens=2000, model_name=ai_config.DEFAULT_MODEL)
+        call(len(prompt) // 4, estimated_output_tokens=2000, model_name=ai_config.DEFAULT_MODEL,
+             estimated_thoughts_tokens=2048)
         for prompt in analysis_calls
     ]
     assert budget.log_request.call_count == 3

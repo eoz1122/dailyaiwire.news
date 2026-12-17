@@ -1,6 +1,19 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-18T00:04:59+01:00 - R8 thinking estimates and budget denials
+
+Use the gateway's thinking projection in the five caller budget checks:
+zero for disabled thinking, the configured count for fixed thinking, and
+65,536 tokens for dynamic or unspecified thinking. Input and output remain
+estimates. The gateway still enforces the existing daily and monthly caps.
+
+Stop the current article batch on a failed triage or analysis budget check
+or a denied reservation. Do not retry, sleep, or escalate a triage denial
+to full analysis. Other triage failures retain their existing fallback.
+
+Local rollback: revert this commit to restore 7bba6cf. No data migration.
+
 ## 2026-12-17T01:20:14+01:00 - R8 model-aware cost accounting
 
 Estimate input and output separately for the selected model in headline

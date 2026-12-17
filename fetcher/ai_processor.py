@@ -19,6 +19,7 @@ from fetcher.spam import is_spam_source
 from fetcher.db_init import log_processing_attempt
 from services.ai_gateway import AIGateway, log_budget_usage
 from services.ai_schemas import ArticleAnalysis, ArticleTriageDecision
+from services.ai_spend_guard import BudgetExhausted, projected_thinking_tokens
 from services.commercial_screen import screen_rejection
 
 logger = logging.getLogger('fetcher.ai')
@@ -127,6 +128,7 @@ def _triage_batch(records: List[Dict]) -> List[Dict]:
     triage_input = [record["triage_input"] for record in records]
     prompt = build_article_triage_prompt(triage_input)
     model_name = ai_config.ROUTINE_MODEL
+    thinking_budget = ai_config.ROUTINE_THINKING_BUDGET
     triage_gateway = None
 
     try:
@@ -134,14 +136,15 @@ def _triage_batch(records: List[Dict]) -> List[Dict]:
         for mapping_attempt in range(2):
             if not budget.can_make_request(
                 len(triage_prompt) // 4, estimated_output_tokens=400, model_name=model_name,
+                estimated_thoughts_tokens=projected_thinking_tokens(thinking_budget),
             ):
-                logger.warning("Skipping article triage due to budget gate.")
-                return records
+                logger.warning("Skipping batch due to triage budget gate.")
+                return []
             if triage_gateway is None:
                 triage_gateway = AIGateway(
                     model_name=model_name,
                     generation_config={"response_mime_type": "application/json", "temperature": 0},
-                    thinking_budget=ai_config.ROUTINE_THINKING_BUDGET,
+                    thinking_budget=thinking_budget,
                     logger_name='fetcher.ai',
                 )
             validated, response = triage_gateway.generate_structured(
@@ -197,6 +200,9 @@ def _triage_batch(records: List[Dict]) -> List[Dict]:
             )
             logger.info("Flash-Lite triage blocked %d articles: %s", len(blocked_decisions), blocked_reasons)
         return filtered_records
+    except BudgetExhausted:
+        logger.warning("Skipping batch because the triage reservation was denied.")
+        return []
     except Exception as exc:
         logger.warning("Article triage failed, falling back to full analysis: %s", exc)
         return records
@@ -320,7 +326,7 @@ def process_batch(batch: List[Dict], *, metrics=None):
     if metrics is not None:
         metrics.triage_kept += len(prepared_records)
     if not prepared_records:
-        logger.info("Flash-Lite triage blocked all %d prepared articles in this batch.", len(batch))
+        logger.info("No articles advanced to analysis after triage.")
         return []
 
     # Full analysis receives compact contiguous IDs, while persistence still
@@ -334,6 +340,7 @@ def process_batch(batch: List[Dict], *, metrics=None):
             f"SOURCE CONTENT: {record['analysis_context']}"
         )
 
+    thinking_budget = ai_config.ARTICLE_THINKING_BUDGET
     gateway = None
 
     batch_input = [record["analysis_input"] for record in prepared_records]
@@ -346,6 +353,7 @@ def process_batch(batch: List[Dict], *, metrics=None):
         for attempt in range(5):
             if not budget.can_make_request(
                 len(analysis_prompt) // 4, estimated_output_tokens=2000, model_name=model_name,
+                estimated_thoughts_tokens=projected_thinking_tokens(thinking_budget),
             ):
                 logger.warning("Skipping batch due to budget cap.")
                 return []
@@ -354,7 +362,7 @@ def process_batch(batch: List[Dict], *, metrics=None):
                     model_name=model_name,
                     system_instruction=ai_config.get_system_instruction("Strategist"),
                     generation_config=ai_config.GENERATION_CONFIG,
-                    thinking_budget=ai_config.ARTICLE_THINKING_BUDGET,
+                    thinking_budget=thinking_budget,
                     logger_name='fetcher.ai',
                 )
             try:
@@ -394,6 +402,9 @@ def process_batch(batch: List[Dict], *, metrics=None):
                 if metrics is not None:
                     metrics.analysis_returned += len(processed)
                 return processed
+            except BudgetExhausted:
+                logger.warning("Skipping batch because the analysis reservation was denied.")
+                return []
             except AnalysisMappingError as mapping_error:
                 logger.error("Article analysis provenance mismatch: %s", mapping_error)
                 if mapping_retries < 1:

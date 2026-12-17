@@ -16,6 +16,7 @@ from logging_config import setup_logging
 import db
 from services.ai_gateway import AIGateway, log_budget_usage
 from services.ai_schemas import LeadExtractionResult
+from services.ai_spend_guard import projected_thinking_tokens
 import ai_config
 
 setup_logging()
@@ -25,11 +26,12 @@ budget = BudgetTracker()
 class LeadExtractor:
     def __init__(self):
         self.model_name = ai_config.ROUTINE_MODEL
+        self.thinking_budget = ai_config.ROUTINE_THINKING_BUDGET
         self.gateway = AIGateway(
             model_name=self.model_name,
             system_instruction=ai_config.get_system_instruction("LeadExtractor"),
             generation_config={"response_mime_type": "application/json"},
-            thinking_budget=ai_config.ROUTINE_THINKING_BUDGET,
+            thinking_budget=self.thinking_budget,
             logger_name='lead_extractor',
         )
 
@@ -73,6 +75,7 @@ class LeadExtractor:
         # 1. Check Budget & Safety
         if not budget.can_make_request(
             estimated_tokens=1200, estimated_output_tokens=500, model_name=self.model_name,
+            estimated_thoughts_tokens=projected_thinking_tokens(self.thinking_budget),
         ):
             logger.info("💰 Budget Guard: Skipping Lead Extraction.")
             return
