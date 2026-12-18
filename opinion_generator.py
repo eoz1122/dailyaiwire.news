@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 
 import ai_config
 from db import DB_PATH
-from services.ai_gateway import AIGateway
+from services.ai_gateway import AIGateway, log_budget_usage
 from services.ai_schemas import OpinionPieceDraft
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -214,13 +214,7 @@ Return a JSON object:
             generation_config={"temperature": 0.7},
         )
 
-        # Log usage
-        if hasattr(response, 'usage_metadata'):
-            budget.log_request(
-                response.usage_metadata.prompt_token_count or 0,
-                response.usage_metadata.candidates_token_count or 0,
-                category="Opinion Piece"
-            )
+        log_budget_usage(budget, response, category="Opinion Piece", model_name=ai_config.DEFAULT_MODEL)
 
         title = draft.title
         subtitle = draft.subtitle

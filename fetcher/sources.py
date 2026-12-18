@@ -27,7 +27,8 @@ from db import DB_PATH
 from fetcher.db_init import get_last_scan_timestamp, get_recent_published_titles, log_processing_attempt
 from fetcher.spam import is_spam, is_ignored_source
 from fetcher.source_dates import parse_source_published_at
-from services.ai_gateway import AIGateway
+from services.ai_gateway import AIGateway, log_budget_usage
+from services.ai_spend_guard import projected_thinking_tokens
 
 logger = logging.getLogger('fetcher.sources')
 
@@ -794,15 +795,18 @@ def filter_high_signal_headlines(articles: List[Dict], recent_titles=None) -> Li
         logger.info("⚡ using AI Model (Filter): %s", model_name)
 
         # Budget Check
-        estimated_tokens = len(prompt) // 4 + 500
-        if not budget.can_make_request(estimated_tokens):
-             logger.warning("Skipping filter due to budget.")
-             return articles[:8]  # Fallback
+        thinking_budget = ai_config.ROUTINE_THINKING_BUDGET
+        if not budget.can_make_request(
+            len(prompt) // 4, estimated_output_tokens=500, model_name=model_name,
+            estimated_thoughts_tokens=projected_thinking_tokens(thinking_budget),
+        ):
+            logger.warning("Skipping filter due to budget.")
+            return articles[:8]
 
         gateway = AIGateway(
             model_name=model_name,
             generation_config={"temperature": 0},
-            thinking_budget=ai_config.ROUTINE_THINKING_BUDGET,
+            thinking_budget=thinking_budget,
             logger_name='fetcher.sources',
         )
         text, response = gateway.generate_text(
@@ -811,13 +815,7 @@ def filter_high_signal_headlines(articles: List[Dict], recent_titles=None) -> Li
             request_options={'timeout': 120},
         )
 
-        # Log Usage
-        if hasattr(response, 'usage_metadata'):
-             budget.log_request(
-                 getattr(response.usage_metadata, 'prompt_token_count', 0),
-                 getattr(response.usage_metadata, 'candidates_token_count', 0),
-                 category="Headline Filter"
-             )
+        log_budget_usage(budget, response, category="Headline Filter", model_name=model_name)
 
         text = text.replace('Indices:', '').strip()
         indices = [int(i.strip()) for i in text.split(',') if i.strip().isdigit()]

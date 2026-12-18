@@ -75,7 +75,7 @@ def triage(monkeypatch, tmp_path):
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_TRIAGE_ENABLED", True)
     monkeypatch.setattr(ai_processor.ai_config, "ARTICLE_RESEARCH_ENABLED", False)
     monkeypatch.setenv("GEMINI_API_KEY", "synthetic")
-    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda *args: True)
+    monkeypatch.setattr(ai_processor.budget, "can_make_request", lambda *args, **kwargs: True)
     monkeypatch.setattr(ai_processor, "is_spam_source", lambda *args: False)
     monkeypatch.setattr(ai_processor, "log_processing_attempt", Mock())
     gateway = Mock()

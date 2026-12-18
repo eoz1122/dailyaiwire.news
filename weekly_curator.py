@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from logging_config import setup_logging
 import ai_config
 from db import DB_PATH
-from services.ai_gateway import AIGateway
+from services.ai_gateway import AIGateway, log_budget_usage
 from services.ai_spend_guard import BudgetExhausted
 from services.ai_schemas import WeeklyNewsletterDraft
 
@@ -379,17 +379,6 @@ def _build_repair_prompt(base_prompt, draft, errors):
     )
 
 
-def _log_usage(budget, response):
-    usage = getattr(response, "usage_metadata", None)
-    if usage is None:
-        return
-    budget.log_request(
-        getattr(usage, "prompt_token_count", 0) or 0,
-        getattr(usage, "candidates_token_count", 0) or 0,
-        category="Weekly Digest",
-    )
-
-
 def _dry_run_payload(draft, articles):
     return {
         "dry_run": True,
@@ -463,7 +452,10 @@ def generate_newsletter_draft(
                 WeeklyNewsletterDraft,
                 prompt_type="weekly_digest",
             )
-            _log_usage(budget, response)
+            log_budget_usage(
+                budget, response, category="Weekly Digest",
+                model_name=getattr(gateway, "model_name", ai_config.DEFAULT_MODEL),
+            )
             errors = validate_newsletter_draft(draft, top_articles)
             if not errors:
                 break

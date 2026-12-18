@@ -13,6 +13,11 @@ class BudgetExhausted(RuntimeError):
     pass
 
 
+def projected_thinking_tokens(thinking_budget):
+    """Reserve the full allowance for dynamic or unspecified thinking."""
+    return 65_536 if thinking_budget is None or thinking_budget < 0 else thinking_budget
+
+
 def _projection(model, prompt, config):
     # This gateway accounts for text generation, not grounding, media, or cached contexts.
     name = model.removeprefix("models/")
@@ -24,7 +29,7 @@ def _projection(model, prompt, config):
     inputs = len(prompt.encode()) + len(config.model_dump_json(exclude_none=True).encode()) + 64
     output = config.max_output_tokens or 65_536
     thinking = config.thinking_config.thinking_budget if config.thinking_config else None
-    thoughts = 65_536 if thinking is None or thinking < 0 else thinking
+    thoughts = projected_thinking_tokens(thinking)
     candidates = config.candidate_count or 1
     if output < 1 or candidates < 1:
         raise ValueError("AI budget: invalid generation limit")

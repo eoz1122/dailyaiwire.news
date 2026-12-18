@@ -160,9 +160,8 @@ def test_lead_extractor_uses_guard_for_article_and_contact_pages(monkeypatch):
     monkeypatch.setattr(lead_extractor, "fetch_public_html", guarded, raising=False)
     monkeypatch.setattr(lead_extractor.trafilatura, "fetch_url", Mock(side_effect=AssertionError("unguarded fetch")))
     monkeypatch.setattr(lead_extractor.budget, "can_make_request", lambda **k: True)
-    extractor = lead_extractor.LeadExtractor.__new__(lead_extractor.LeadExtractor)
-    extractor.model_name = "unused"
-    extractor.gateway = Mock()
+    monkeypatch.setattr(lead_extractor, "AIGateway", Mock())
+    extractor = lead_extractor.LeadExtractor()
     extractor.gateway.generate_structured.side_effect = RuntimeError("offline test")
     extractor.extract_and_log("https://example.com/story", "Example")
     assert guarded.call_args.args == ("https://example.com/story",)
