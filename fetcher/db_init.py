@@ -272,6 +272,20 @@ def init_db():
     conn.close()
 
 
+def _scan_timestamp(value, *, now: datetime, default: datetime, scope: str) -> datetime:
+    """Read a checkpoint as naive UTC without logging untrusted metadata."""
+    try:
+        stamp = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        if stamp.tzinfo is not None:
+            stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+        if stamp <= now:
+            return stamp
+    except (TypeError, ValueError, OverflowError):
+        pass
+    logger.warning("Invalid RSS checkpoint (%s); using bounded recovery.", scope)
+    return default
+
+
 def get_last_scan_timestamp() -> datetime:
     """Retrieves the last successful scan timestamp from metadata."""
     conn = sqlite3.connect(DB_PATH)
@@ -279,10 +293,9 @@ def get_last_scan_timestamp() -> datetime:
     cursor.execute("SELECT value FROM metadata WHERE key = 'last_scan_timestamp'")
     row = cursor.fetchone()
     conn.close()
-    if row:
-        return datetime.fromisoformat(row[0])
-    # Fallback: 24 hours ago if no record exists
-    return datetime.utcnow() - timedelta(hours=24)
+    now = datetime.utcnow()
+    default = now - timedelta(hours=24)
+    return _scan_timestamp(row[0], now=now, default=default, scope="global") if row else default
 
 
 @dataclass
@@ -296,12 +309,14 @@ class FeedScan:
         # Feed URLs may include credentials. Never persist them in metadata.
         key = "rss_scan:" + hashlib.sha256(url.encode()).hexdigest()
         row = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
-        cutoff = datetime.fromisoformat(row[0]) if row else fallback
-        if cutoff.tzinfo is not None:
-            cutoff = cutoff.astimezone(timezone.utc).replace(tzinfo=None)
+        # A corrupt feed may have missed entries before the latest global scan.
+        earliest = self.started_at - timedelta(hours=48)
+        cutoff = _scan_timestamp(
+            row[0] if row else fallback, now=self.started_at, default=earliest, scope="feed"
+        )
         # Pin the initial fallback even on failure, before the global clock advances.
         self.checkpoints.setdefault(key, cutoff)
-        return key, max(cutoff, self.started_at - timedelta(hours=48))
+        return key, max(cutoff, earliest)
 
 
 def update_last_scan_timestamp(ts: datetime, checkpoints: dict[str, datetime] | None = None):

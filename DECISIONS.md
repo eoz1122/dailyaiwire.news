@@ -1,6 +1,17 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-20T00:39:50+01:00 - Recover invalid RSS checkpoints
+
+Normalize valid offsets to UTC. Treat malformed, null, overflowing and future
+checkpoints as unusable, and log only their scope. A damaged feed gets the
+bounded 48-hour recovery window, not the global timestamp, which can be newer
+than missed articles. An invalid global checkpoint uses the existing 24-hour
+default without overriding valid feed checkpoints. Keep writes in the normal
+ingestion transaction and do not suppress database failures.
+
+Revert this change to restore the previous parser. There is no schema change.
+
 ## 2026-12-19T20:52:08+01:00 - Combined arXiv RSS and feed recovery
 
 Combine enabled arXiv RSS categories into one sorted HTTPS request to

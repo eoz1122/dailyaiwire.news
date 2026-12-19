@@ -1,4 +1,5 @@
 """Exercise the actual ingestion boundaries with local, synthetic data only."""
+import hashlib
 import sqlite3
 import sys
 from contextlib import closing
@@ -132,6 +133,65 @@ def test_feed_recovers_from_last_success_not_latest_global_scan(rss, monkeypatch
     assert rss.run() == []
     rss.responses[url] = first + _rss_item("Missed", rss.now - timedelta(hours=4))
     assert rss.run() == ["Missed"]
+    assert rss.run() == []
+
+
+@pytest.mark.parametrize("bad_stamp", [
+    "not-a-timestamp", None, b"not-text", "0001-01-01T00:00:00+01:00",
+    "9999-12-31T23:59:59-01:00", "9999-01-01T00:00:00",
+])
+def test_invalid_feed_checkpoint_is_isolated_and_repaired(rss, caplog, bad_stamp):
+    damaged = "https://example.invalid/a?key=private-value"
+    healthy = "https://example.invalid/b"
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)", [("A", damaged), ("B", healthy)])
+    key = "rss_scan:" + hashlib.sha256(damaged.encode()).hexdigest()
+    rss.db.execute("INSERT INTO metadata VALUES (?, ?)", (key, bad_stamp))
+    rss.responses[damaged] = (
+        _rss_item("Stale", rss.now - timedelta(hours=49)) +
+        _rss_item("Recovered", rss.now - timedelta(hours=47))
+    )
+    rss.responses[healthy] = (
+        _rss_item("AlreadySeen", rss.now - timedelta(hours=9)) +
+        _rss_item("New", rss.now - timedelta(hours=1))
+    )
+    assert rss.run() == ["Recovered", "New"]
+    assert rss.requests == [damaged, healthy]
+    assert "Invalid RSS checkpoint" in caplog.text
+    assert "private-value" not in caplog.text
+    assert "not-a-timestamp" not in caplog.text
+    saved = rss.db.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()[0]
+    assert datetime.fromisoformat(saved) >= rss.now.replace(tzinfo=None)
+    assert rss.run() == []
+
+
+@pytest.mark.parametrize("bad_stamp", ["invalid-global", None, "0001-01-01T00:00:00+01:00",
+                                       "9999-01-01T00:00:00"])
+def test_invalid_global_checkpoint_preserves_valid_feed_offsets(rss, bad_stamp, caplog):
+    first, second = "https://example.invalid/first", "https://example.invalid/second"
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)", [("A", first), ("B", second)])
+    rss.db.execute("UPDATE metadata SET value = ?", (bad_stamp,))
+    key = "rss_scan:" + hashlib.sha256(first.encode()).hexdigest()
+    valid = (rss.now - timedelta(hours=30)).astimezone(timezone(timedelta(hours=3)))
+    rss.db.execute("INSERT INTO metadata VALUES (?, ?)", (key, valid.isoformat()))
+    rss.responses[first] = _rss_item("FromOffset", rss.now - timedelta(hours=29))
+    rss.responses[second] = (
+        _rss_item("TooOld", rss.now - timedelta(hours=25)) +
+        _rss_item("Default", rss.now - timedelta(hours=23))
+    )
+    assert rss.run() == ["FromOffset", "Default"]
+    assert "invalid-global" not in caplog.text
+    assert rss.run() == []
+
+
+def test_invalid_feed_checkpoint_does_not_advance_on_outage(rss):
+    url = "https://example.invalid/interrupted"
+    rss.db.execute("INSERT INTO sources VALUES ('A', ?, 1)", (url,))
+    key = "rss_scan:" + hashlib.sha256(url.encode()).hexdigest()
+    rss.db.execute("INSERT INTO metadata VALUES (?, 'broken')", (key,))
+    rss.responses[url] = RuntimeError("HTTP 403")
+    assert rss.run() == []
+    rss.responses[url] = _rss_item("AfterOutage", rss.now - timedelta(hours=36))
+    assert rss.run() == ["AfterOutage"]
     assert rss.run() == []
 
 
