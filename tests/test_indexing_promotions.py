@@ -235,9 +235,9 @@ def test_fetch_cycle_picks_after_dedup_and_rechecks_when_idle(monkeypatch):
     events = []
     batches = iter([[{"title": "Synthetic"}], []])
     monkeypatch.setattr(fetcher, "init_db", lambda: None)
-    monkeypatch.setattr(fetcher, "fetch_all_sources", lambda *, metrics: next(batches))
+    monkeypatch.setattr(fetcher, "fetch_all_sources", lambda *, metrics, scan: next(batches))
     monkeypatch.setattr(fetcher, "record_fetcher_cycle", lambda metrics: None)
-    monkeypatch.setattr(fetcher, "update_last_scan_timestamp", lambda stamp: None)
+    monkeypatch.setattr(fetcher, "update_last_scan_timestamp", lambda stamp, checkpoints: None)
     monkeypatch.setattr(fetcher, "process_batch", lambda batch, *, metrics: batch)
     monkeypatch.setattr(fetcher, "remove_duplicates", lambda **kw: events.append("dedup"))
     monkeypatch.setattr(fetcher, "promote_next_article", lambda: events.append("pick"))

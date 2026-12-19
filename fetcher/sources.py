@@ -9,6 +9,7 @@ import logging
 import re
 import html
 import feedparser
+from feedparser.exceptions import CharacterEncodingOverride
 import requests
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,7 +25,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 import ai_config
 from services.story_dedup import canonical_research_paper_id, has_distinct_development, likely_same_story
 from db import DB_PATH
-from fetcher.db_init import get_last_scan_timestamp, get_recent_published_titles, log_processing_attempt
+from fetcher.db_init import FeedScan, get_last_scan_timestamp, get_recent_published_titles, log_processing_attempt
 from fetcher.spam import is_spam, is_ignored_source
 from fetcher.source_dates import parse_source_published_at
 from services.ai_gateway import AIGateway, log_budget_usage
@@ -859,7 +860,32 @@ def _remember_research_paper(link: str, known_research_ids: set[str]) -> None:
         known_research_ids.add(paper_id)
 
 
-def fetch_all_sources(*, metrics=None) -> List[Dict]:
+_ARXIV_RSS = re.compile(
+    r"https?://(?:export\.|rss\.|www\.)?arxiv\.org/rss/"
+    r"([a-zA-Z0-9.-]+(?:\+[a-zA-Z0-9.-]+)*)/?"
+)
+
+
+def _combine_arxiv_feeds(sources):
+    """Group enabled categories at the first arXiv slot, without editing source rows."""
+    feeds = []
+    labels = {}
+    for name, url in sources:
+        match = _ARXIV_RSS.fullmatch(url)
+        if not match:
+            feeds.append((name, url))
+            continue
+        if not labels:
+            position = len(feeds)
+        for category in match[1].split("+"):
+            labels.setdefault(category, name)
+    if labels:
+        url = "https://rss.arxiv.org/rss/" + "+".join(sorted(labels))
+        feeds.insert(position, ("ArXiv Research", url))
+    return feeds, labels
+
+
+def fetch_all_sources(*, metrics=None, scan: FeedScan | None = None) -> List[Dict]:
     """Fetches news from multiple specific AI feeds and Google News."""
     # 1. Fetch Active Sources from DB
     conn = sqlite3.connect(DB_PATH)
@@ -880,6 +906,7 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
     # Runtime safety: filter out any sources with missing URLs
     sources = [(name, url) for name, url in sources if url and url.strip() and url.strip().lower() != 'none']
     active_source_names = {name for name, _url in sources}
+    sources, arxiv_labels = _combine_arxiv_feeds(sources)
 
     if not sources:
         logger.warning("⚠️ No active sources found in DB.")
@@ -911,9 +938,7 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
     quality_conn = sqlite3.connect(DB_PATH)
     _ensure_repo_quality_cache_schema(quality_conn)
 
-    # GET STATE: Only fetch articles after last scan
-    last_scan = get_last_scan_timestamp()
-    logger.info("📡 Only scanning news published since: %s", last_scan.strftime('%Y-%m-%d %H:%M:%S'))
+    fallback = get_last_scan_timestamp()
 
     for source_name, url in sources:
         source_health["scanned"] += 1
@@ -922,11 +947,17 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
             logger.info("Skipping direct RSS fetch for %s (handled by dedicated extractor).", source_name)
             continue
 
-        logger.info("Fetching from %s...", source_name)
+        combined = bool(arxiv_labels) and _ARXIV_RSS.fullmatch(url) is not None
+        last_scan = fallback
+        if scan is not None:
+            key, last_scan = scan.begin(quality_conn, url, fallback)
+        logger.info("Fetching from %s since %s", source_name, last_scan.isoformat())
         try:
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
             }
+            if combined:
+                headers["User-Agent"] = "DailyAIWireBot/1.0 (+https://dailyaiwire.news)"
             try:
                 resp = _fetch_feed_response(url, headers, source_name)
                 if not _looks_like_feed_response(resp):
@@ -939,6 +970,13 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
                     source_health["non_feed"] += 1
                     continue
                 feed = feedparser.parse(resp.content)
+                # feedparser can return partial items even for truncated XML.
+                if getattr(feed, "bozo", False) and not isinstance(
+                    getattr(feed, "bozo_exception", None), CharacterEncodingOverride
+                ):
+                    logger.warning("Malformed feed from %s; retaining previous checkpoint.", source_name)
+                    source_health["non_feed"] += 1
+                    continue
             except Exception as req_err:
                 logger.warning("   ⚠️ Connection error for %s: %s", source_name, req_err)
                 source_health["connection_errors"] += 1
@@ -950,11 +988,14 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
 
             skipped_count = 0
             added_count = 0
+            has_dated_entries = False
             for entry in entries:
                 if is_spam(entry.title):
                     continue
 
                 dt_published = _entry_published_at(entry)
+                if dt_published is not None:
+                    has_dated_entries = True
                 if dt_published is None or dt_published <= last_scan:
                     skipped_count += 1
                     continue
@@ -970,9 +1011,17 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
                     existing_urls,
                     known_research_ids,
                 ):
-                    time.sleep(4)  # Rate Limit Safety
+                    # The combined RSS response already contains every paper.
+                    if not combined:
+                        time.sleep(4)  # Rate Limit Safety
                     # SMART SOURCE DISCOVERY
                     real_source = source_name
+                    if combined:
+                        real_source = next(
+                            (arxiv_labels[tag["term"]] for tag in getattr(entry, "tags", [])
+                             if tag.get("term") in arxiv_labels),
+                            source_name,
+                        )
 
                     if source_name in ["Google News", "Hacker News (AI)", "Papers with Code"]:
                         if hasattr(entry, 'source') and 'title' in entry.source:
@@ -1041,6 +1090,8 @@ def fetch_all_sources(*, metrics=None) -> List[Dict]:
                     _remember_research_paper(link, known_research_ids)
                     added_count += 1
 
+            if scan is not None and has_dated_entries:
+                scan.checkpoints[key] = scan.started_at
             source_health["added"] += added_count
             logger.info("Feed entries: %d found, %d new, %d old or undated.", len(entries), added_count, skipped_count)
 

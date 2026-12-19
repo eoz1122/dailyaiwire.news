@@ -3,6 +3,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,157 @@ import db
 import fetcher
 from fetcher import ai_processor, sources
 from services import lead_extractor
+
+
+def _rss_item(slug, published, category="", link=None):
+    return (
+        f"<item><title>Synthetic {slug}</title><link>{link or 'https://example.invalid/' + slug}</link>"
+        f"<category>{category}</category><pubDate>{format_datetime(published)}</pubDate></item>"
+    )
+
+
+@pytest.fixture
+def rss(cycle, monkeypatch):
+    from fetcher import db_init
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cycle.executescript("""
+        DELETE FROM sources;
+        CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
+    """)
+    cycle.execute("INSERT INTO metadata VALUES ('last_scan_timestamp', ?)",
+                  ((now - timedelta(hours=6)).replace(tzinfo=None).isoformat(),))
+    cycle.commit()
+    monkeypatch.setattr(db_init, "DB_PATH", sources.DB_PATH)
+    monkeypatch.setattr(sources, "get_last_scan_timestamp", db_init.get_last_scan_timestamp)
+    monkeypatch.setattr(fetcher, "update_last_scan_timestamp", db_init.update_last_scan_timestamp)
+    monkeypatch.setattr(sources, "_fetch_huggingface_papers", lambda: [])
+    requests, seen, responses, sleeps = [], [], {}, []
+    monkeypatch.setattr(sources, "time", SimpleNamespace(sleep=sleeps.append))
+
+    def fake_fetch(url, headers, name):
+        requests.append(url)
+        item = responses.get(url, "")
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, bytes):
+            return SimpleNamespace(headers={}, content=item, text=item.decode())
+        xml = f'<rss version="2.0"><channel><title>Test</title>{item}</channel></rss>'
+        return SimpleNamespace(headers={"content-type": "application/rss+xml"}, content=xml.encode())
+
+    def capture(rows, recent):
+        seen.extend(rows)
+        return []
+
+    def run():
+        cycle.commit()
+        seen.clear()
+        requests.clear()
+        fetcher._ingest_cycle(fetcher.FetcherCycleMetrics())
+        return [r["title"].removeprefix("Synthetic ") for r in seen]
+
+    monkeypatch.setattr(sources, "_fetch_feed_response", fake_fetch)
+    monkeypatch.setattr(sources, "filter_high_signal_headlines", capture)
+    return SimpleNamespace(db=cycle, requests=requests, seen=seen, responses=responses,
+                           now=now, run=run, sleeps=sleeps)
+
+
+def test_arxiv_one_request_preserves_labels_and_deduplicates_cross_lists(rss):
+    categories = ["cs.AI", "cs.LG", "cs.CV", "cs.CL", "cs.RO"]
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)", [
+        ("ArXiv " + cat, "http://export.arxiv.org/rss/" + cat) for cat in categories
+    ])
+    rss.db.execute("INSERT INTO sources VALUES ('Inactive','https://rss.arxiv.org/rss/cs.SE',0)")
+    rss.db.execute("INSERT INTO sources VALUES ('Duplicate','https://rss.arxiv.org/rss/cs.AI',1)")
+    url = "https://rss.arxiv.org/rss/cs.AI+cs.CL+cs.CV+cs.LG+cs.RO"
+    stamp = rss.now - timedelta(hours=1)
+    rss.responses[url] = (
+        _rss_item("Robotics", stamp, "cs.RO", "https://arxiv.org/abs/2612.11111") +
+        _rss_item("Crosslist", stamp, "cs.LG", "https://arxiv.org/abs/2612.11111v2") +
+        _rss_item("Vision", stamp, "cs.CV", "https://arxiv.org/abs/2612.11112")
+    )
+    titles = rss.run()
+    assert rss.requests == [url]
+    assert titles == ["Robotics", "Vision"]
+    assert [r["source"] for r in rss.seen] == ["ArXiv cs.RO", "ArXiv cs.CV"]
+    assert rss.sleeps == []
+    assert rss.db.execute("SELECT COUNT(*) FROM sources WHERE url LIKE 'http://export.%'").fetchone()[0] == 5
+
+
+@pytest.mark.parametrize("failure", [
+    RuntimeError("HTTP 403"), b"<html>not a feed</html>", b"<rss><channel>", "",
+    "<item><title>Synthetic undated</title><link>https://example.invalid/undated</link></item>",
+])
+def test_failed_feed_catches_up_once_while_other_feed_advances(rss, failure):
+    slow = "https://example.invalid/slow?key=synthetic"
+    fast = "https://example.invalid/fast"
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)", [("Slow", slow), ("Fast", fast)])
+    stamp = rss.now - timedelta(hours=2)
+    rss.responses.update({slow: failure, fast: _rss_item("Current", stamp)})
+    assert rss.run() == ["Current"]
+    assert rss.run() == []
+    rss.responses[slow] = _rss_item("Recovered", stamp)
+    assert rss.run() == ["Recovered"]
+    assert rss.run() == []
+    assert all("synthetic" not in row[0] for row in rss.db.execute("SELECT key FROM metadata"))
+
+
+def test_truncated_response_cannot_replay_partial_results(rss):
+    url = "https://example.invalid/broken"
+    rss.db.execute("INSERT INTO sources VALUES ('Broken', ?, 1)", (url,))
+    item = _rss_item("Partial", rss.now - timedelta(hours=1))
+    rss.responses[url] = ("<rss><channel>" + item).encode()
+    assert rss.run() == []
+    rss.responses[url] = item
+    assert rss.run() == ["Partial"]
+    assert rss.run() == []
+
+
+def test_feed_recovers_from_last_success_not_latest_global_scan(rss, monkeypatch):
+    from fetcher.db_init import FeedScan
+
+    url = "https://example.invalid/intermittent"
+    rss.db.execute("INSERT INTO sources VALUES ('News', ?, 1)", (url,))
+    starts = iter(rss.now.replace(tzinfo=None) - timedelta(hours=h) for h in (5, 3, 1, 0))
+    monkeypatch.setattr(fetcher, "FeedScan", lambda: FeedScan(next(starts)))
+    first = _rss_item("First", rss.now - timedelta(hours=5, minutes=30))
+    rss.responses[url] = first
+    assert rss.run() == ["First"]
+    rss.responses[url] = RuntimeError("HTTP 429")
+    assert rss.run() == []
+    rss.responses[url] = first + _rss_item("Missed", rss.now - timedelta(hours=4))
+    assert rss.run() == ["Missed"]
+    assert rss.run() == []
+
+
+def test_combined_feed_failure_recovers_with_bounded_window(rss):
+    rss.db.execute("INSERT INTO sources VALUES ('AI', 'https://export.arxiv.org/rss/cs.AI', 1)")
+    rss.db.execute("UPDATE metadata SET value = datetime('now', '-7 days')")
+    url = "https://rss.arxiv.org/rss/cs.AI"
+    rss.responses[url] = RuntimeError("HTTP 403")
+    assert rss.run() == []
+    assert rss.requests == [url]
+    rss.responses[url] = (
+        _rss_item("Too old", rss.now - timedelta(hours=49), "cs.AI") +
+        _rss_item("Recent", rss.now - timedelta(hours=47), "cs.AI")
+    )
+    assert rss.run() == ["Recent"]
+    assert rss.run() == []
+
+
+def test_failed_processing_does_not_commit_feed_progress(rss, monkeypatch):
+    url = "https://example.invalid/news"
+    rss.db.execute("INSERT INTO sources VALUES ('News', ?, 1)", (url,))
+    rss.responses[url] = _rss_item("Pending", rss.now - timedelta(hours=1))
+    with monkeypatch.context() as patch:
+        patch.setattr(sources, "filter_high_signal_headlines", lambda rows, recent: rows)
+        patch.setattr(fetcher, "process_batch", lambda rows, **kw: rows)
+        def crash(*args, **kwargs):
+            raise RuntimeError("simulated save failure")
+        patch.setattr(fetcher, "save_to_db", crash)
+        with pytest.raises(RuntimeError, match="simulated save failure"):
+            rss.run()
+    assert rss.run() == ["Pending"]
 
 
 @pytest.fixture
@@ -41,7 +193,7 @@ def cycle(monkeypatch, tmp_path):
         monkeypatch.setenv("FETCHER_BATCH_SIZE", "2")
         monkeypatch.setenv("FETCHER_MAX_ANALYZED_ARTICLES_PER_DAY", "0")
         monkeypatch.setattr(fetcher, "init_db", lambda: None)
-        monkeypatch.setattr(fetcher, "update_last_scan_timestamp", lambda stamp: None)
+        monkeypatch.setattr(fetcher, "update_last_scan_timestamp", lambda stamp, checkpoints: None)
         monkeypatch.setattr(fetcher, "time", SimpleNamespace(sleep=lambda seconds: None))
         monkeypatch.setattr(fetcher, "remove_duplicates", lambda **kwargs: None)
         monkeypatch.setattr(fetcher, "run_due_publication_checks", lambda: None)

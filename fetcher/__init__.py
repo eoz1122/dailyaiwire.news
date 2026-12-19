@@ -33,7 +33,7 @@ logger = logging.getLogger('fetcher')
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
 
-from fetcher.db_init import init_db, update_last_scan_timestamp
+from fetcher.db_init import FeedScan, init_db, update_last_scan_timestamp
 from fetcher.sources import fetch_all_sources
 from fetcher.ai_processor import process_batch
 from fetcher.persistence import save_to_db, process_social_queue, run_due_publication_checks
@@ -111,16 +111,17 @@ def _run_cycle(metrics: FetcherCycleMetrics):
 
 
 def _ingest_cycle(metrics: FetcherCycleMetrics) -> int:
-    # Record scan start time
-    scan_start_time = datetime.utcnow()
-
+    scan = FeedScan()
     logger.info("Aggregating Intelligence from Multiple Sources...")
-    new_articles = fetch_all_sources(metrics=metrics)
+    new_articles = fetch_all_sources(metrics=metrics, scan=scan)
+    saved = _process_candidates(new_articles, metrics)
+    update_last_scan_timestamp(scan.started_at, scan.checkpoints)
+    return saved
 
+
+def _process_candidates(new_articles, metrics: FetcherCycleMetrics) -> int:
     if not new_articles:
         logger.info("Everything up to date. No new intelligence to process.")
-        # Advance frontier even if no articles passed the high-signal filter
-        update_last_scan_timestamp(scan_start_time)
         return 0
 
     logger.info("New High-Signal Articles to Process: %d", len(new_articles))
@@ -156,7 +157,6 @@ def _ingest_cycle(metrics: FetcherCycleMetrics) -> int:
             )
         else:
             logger.warning("⚠️ No articles left after analysis caps. Skipping expensive processing.")
-        update_last_scan_timestamp(scan_start_time)
         return 0
 
     if len(new_articles) > len(limited_articles):
@@ -197,9 +197,6 @@ def _ingest_cycle(metrics: FetcherCycleMetrics) -> int:
 
         # Sleep 15s between batches to avoid rate limits
         time.sleep(15)
-
-    # Save timestamp only after full processing attempt
-    update_last_scan_timestamp(scan_start_time)
 
     # Run deduplication BEFORE generating expensive audio
     logger.info("Running deduplication before audio generation...")
