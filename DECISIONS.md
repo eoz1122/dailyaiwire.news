@@ -1,6 +1,39 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-19T20:52:08+01:00 - Combined arXiv RSS and feed recovery
+
+Combine enabled arXiv RSS categories into one sorted HTTPS request to
+rss.arxiv.org. Keep the configured rows and use matching category tags for
+attribution. Do not sleep per paper when reading the combined response.
+
+Use the existing metadata table for a UTC checkpoint per feed URL, keyed by
+its digest. The combined feed has one checkpoint for its category set. Seed
+from the previous global scan, including on first failure, and look back at
+most 48 hours. A failed, malformed, empty or undated feed does not advance.
+Commit checkpoints together after candidate processing, including when
+editorial filters select nothing. Existing selection and spend caps still apply.
+Recovery is limited to entries the publisher still returns.
+
+Rollback: revert the change as a unit to c1392d6. The global checkpoint is
+maintained for compatibility; the previous code ignores the new metadata keys.
+
+## 2026-12-19T15:21:45+01:00 - R8 long annual report names
+
+Allow longer names between an edition year and "report" when the name
+explicitly includes "annual". Do not cross another year to find the report.
+Keep the short rule for generic reports to avoid treating ordinary reporting
+dates as editions. Revert this commit to return to the a51d84d matcher.
+
+## 2026-12-19T12:36:28+01:00 - R8 model and report edition years
+
+Keep years that identify model versions or report editions when comparing
+headlines. Match by position so a publication date in the same headline can
+still be ignored. Different explicit report editions override textual similarity
+even when the wording changes. This only affects duplicate checks, not stored
+titles or publication dates. Revert this commit to restore the previous matcher;
+no data migration is needed.
+
 ## 2026-12-18T00:04:59+01:00 - R8 thinking estimates and budget denials
 
 Use the gateway's thinking projection in the five caller budget checks:

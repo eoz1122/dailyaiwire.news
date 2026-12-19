@@ -2,10 +2,13 @@
 Fetcher — Database Initialization & Metadata Helpers
 Schema creation, lazy migrations, and scan tracking.
 """
+import hashlib
 import os
 import sqlite3
 import logging
-from datetime import datetime, timedelta
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import List
 
 from db import DB_PATH
@@ -282,21 +285,39 @@ def get_last_scan_timestamp() -> datetime:
     return datetime.utcnow() - timedelta(hours=24)
 
 
-def update_last_scan_timestamp(ts: datetime):
-    """Updates the last successful scan timestamp in metadata."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_scan_timestamp', ?)", (ts.isoformat(),))
-    # Blocked Sources Table (Dynamic Blocklist)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS blocked_sources (
-            domain TEXT PRIMARY KEY,
-            added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
+@dataclass
+class FeedScan:
+    """Keep pending UTC checkpoints local to one ingestion attempt."""
 
-    conn.commit()
-    conn.close()
+    started_at: datetime = field(default_factory=datetime.utcnow)
+    checkpoints: dict[str, datetime] = field(default_factory=dict)
+
+    def begin(self, conn, url: str, fallback: datetime) -> tuple[str, datetime]:
+        # Feed URLs may include credentials. Never persist them in metadata.
+        key = "rss_scan:" + hashlib.sha256(url.encode()).hexdigest()
+        row = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
+        cutoff = datetime.fromisoformat(row[0]) if row else fallback
+        if cutoff.tzinfo is not None:
+            cutoff = cutoff.astimezone(timezone.utc).replace(tzinfo=None)
+        # Pin the initial fallback even on failure, before the global clock advances.
+        self.checkpoints.setdefault(key, cutoff)
+        return key, max(cutoff, self.started_at - timedelta(hours=48))
+
+
+def update_last_scan_timestamp(ts: datetime, checkpoints: dict[str, datetime] | None = None):
+    """Commit feed progress and the legacy fallback in the same transaction."""
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            [(key, stamp.isoformat()) for key, stamp in (checkpoints or {}).items()],
+        )
+        conn.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_scan_timestamp', ?)", (ts.isoformat(),))
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS blocked_sources (
+                domain TEXT PRIMARY KEY,
+                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
 
 
 def get_recent_published_titles(hours=72) -> List[str]:
