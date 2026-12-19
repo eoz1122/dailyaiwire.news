@@ -1,6 +1,13 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-19T15:21:45+01:00 - R8 long annual report names
+
+Allow longer names between an edition year and "report" when the name
+explicitly includes "annual". Do not cross another year to find the report.
+Keep the short rule for generic reports to avoid treating ordinary reporting
+dates as editions. Revert this commit to return to the a51d84d matcher.
+
 ## 2026-12-19T12:36:28+01:00 - R8 model and report edition years
 
 Keep years that identify model versions or report editions when comparing

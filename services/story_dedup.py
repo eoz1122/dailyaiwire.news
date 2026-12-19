@@ -37,9 +37,13 @@ _VERSION_RE = re.compile(
     r"[-\s]*v?(\d+(?:\.\d+)*[a-z]?)\b", re.I,
 )
 _YEAR = r"(?:19|20)\d{2}"
+# Long names need an explicit "annual" marker. Stop at a new year or report
+# rather than attaching a publication label to a later edition.
+_REPORT_WORD = rf"(?!(?:{_YEAR}|annual|report)\b)[\w&'-]+,?\s+"
 _REPORT_EDITIONS = (
     re.compile(rf"\breport\s+(?:for\s+)?\(?({_YEAR})\b", re.I),
-    re.compile(rf"\b({_YEAR})\s+(?:[\w-]+\s+){{0,3}}report\b", re.I),
+    re.compile(rf"\b({_YEAR})\s+(?:(?!{_YEAR}\b)[\w-]+\s+){{0,3}}report\b", re.I),
+    re.compile(rf"\b({_YEAR})\s+(?:{_REPORT_WORD})*annual\s+(?:{_REPORT_WORD})*report\b", re.I),
 )
 _MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
           r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")

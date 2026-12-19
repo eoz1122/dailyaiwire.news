@@ -234,6 +234,9 @@ def test_changed_figures_in_identical_headlines_remain_distinct(original, update
     "Stanford publishes AI Index annual report {}",
     "Stanford publishes AI Index annual report ({})",
     "Stanford publishes its {} annual report",
+    "Stanford publishes {} AI safety and governance annual report",
+    "Stanford publishes its {} AI safety, governance & responsible innovation annual report",
+    "Stanford publishes its {} annual AI safety and governance report",
     "Stanford publishes {} AI Index Report",
     "Stanford publishes annual report for {} on May 12, 2026",
 ])
@@ -256,9 +259,17 @@ def test_different_annual_editions_survive_rewording():
     assert not likely_same_story(new, old)
 
 
+def test_long_annual_report_retains_edition_when_headline_changes():
+    old = "Stanford publishes 2024 AI safety and governance annual report"
+    new = "Stanford releases 2025 AI safety and governance annual report"
+    assert has_distinct_development(new, old)
+    assert not likely_same_story(new, old)
+
+
 @pytest.mark.parametrize("title", [
     "OpenAI launches GPT 2024",
     "Stanford publishes its 2024 annual report",
+    "Stanford publishes its 2024 AI safety and governance annual report",
 ])
 def test_same_edition_with_changed_publication_labels_is_a_duplicate(title):
     left = f"December 17, 2025: {title}"
@@ -269,8 +280,12 @@ def test_same_edition_with_changed_publication_labels_is_a_duplicate(title):
 
 @pytest.mark.parametrize("title", [
     "Researchers report new AI safety findings ({})",
+    "{} Researchers, clinicians report new AI safety findings",
     "Stanford publishes its 2024 annual report on {}-12-17",
     "In {}, Stanford publishes its 2024 annual report",
+    "{}: Stanford publishes 2024 AI safety and governance annual report",
+    "Stanford publishes in {} its 2024 AI safety and governance annual report",
+    "On May 12, {} Stanford publishes its 2024 AI safety and governance annual report",
 ])
 def test_report_coverage_dates_are_not_edition_years(title):
     left, right = title.format(2025), title.format(2026)
