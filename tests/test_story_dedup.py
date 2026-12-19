@@ -227,6 +227,57 @@ def test_changed_figures_in_identical_headlines_remain_distinct(original, update
     assert not likely_same_story(original, updated)
 
 
+@pytest.mark.parametrize("title", [
+    "OpenAI launches GPT {}",
+    "OpenAI launches GPT {}: new reasoning capabilities",
+    "New Gemini {} release arrives in 2026",
+    "Stanford publishes AI Index annual report {}",
+    "Stanford publishes AI Index annual report ({})",
+    "Stanford publishes its {} annual report",
+    "Stanford publishes {} AI Index Report",
+    "Stanford publishes annual report for {} on May 12, 2026",
+])
+def test_year_identifies_the_model_or_report_edition(title):
+    from fetcher import sources
+
+    older, newer = title.format(2024), title.format(2025)
+    for left, right in [(older, newer), (newer, older)]:
+        assert has_distinct_development(left, right)
+        assert not likely_same_story(left, right)
+        assert not sources._is_duplicate_of_recent_title(left, right)
+    rows = [{"title": older}, {"title": newer}]
+    assert sources._apply_deterministic_candidate_quality_gate(rows) == rows
+
+
+def test_different_annual_editions_survive_rewording():
+    old = "Stanford publishes AI Index annual report 2024"
+    new = "Stanford releases AI Index annual report 2025"
+    assert has_distinct_development(new, old)
+    assert not likely_same_story(new, old)
+
+
+@pytest.mark.parametrize("title", [
+    "OpenAI launches GPT 2024",
+    "Stanford publishes its 2024 annual report",
+])
+def test_same_edition_with_changed_publication_labels_is_a_duplicate(title):
+    left = f"December 17, 2025: {title}"
+    right = f"{title} in 2026"
+    assert not has_distinct_development(left, right)
+    assert likely_same_story(left, right)
+
+
+@pytest.mark.parametrize("title", [
+    "Researchers report new AI safety findings ({})",
+    "Stanford publishes its 2024 annual report on {}-12-17",
+    "In {}, Stanford publishes its 2024 annual report",
+])
+def test_report_coverage_dates_are_not_edition_years(title):
+    left, right = title.format(2025), title.format(2026)
+    assert not has_distinct_development(left, right)
+    assert likely_same_story(left, right)
+
+
 def test_change_of_calendar_label_is_not_a_change_of_figures():
     original = "OpenAI launches GPT 5 in 2026"
     updated = "OpenAI launches GPT 5 in 2027"

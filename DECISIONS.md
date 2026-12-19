@@ -1,6 +1,15 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-19T12:36:28+01:00 - R8 model and report edition years
+
+Keep years that identify model versions or report editions when comparing
+headlines. Match by position so a publication date in the same headline can
+still be ignored. Different explicit report editions override textual similarity
+even when the wording changes. This only affects duplicate checks, not stored
+titles or publication dates. Revert this commit to restore the previous matcher;
+no data migration is needed.
+
 ## 2026-12-18T00:04:59+01:00 - R8 thinking estimates and budget denials
 
 Use the gateway's thinking projection in the five caller budget checks:

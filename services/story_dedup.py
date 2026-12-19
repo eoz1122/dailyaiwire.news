@@ -36,11 +36,16 @@ _VERSION_RE = re.compile(
     r"\b(?:gpt|gemini|claude|sonnet|opus|haiku|llama|deepseek|qwen|grok|mistral|model|version|v)"
     r"[-\s]*v?(\d+(?:\.\d+)*[a-z]?)\b", re.I,
 )
+_YEAR = r"(?:19|20)\d{2}"
+_REPORT_EDITIONS = (
+    re.compile(rf"\breport\s+(?:for\s+)?\(?({_YEAR})\b", re.I),
+    re.compile(rf"\b({_YEAR})\s+(?:[\w-]+\s+){{0,3}}report\b", re.I),
+)
 _MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
           r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
 _CALENDAR_LABEL_RE = re.compile(
-    r"(?<!\S)(?:(?:in|on)\s+)?\(?(?:"
-    r"(?:19|20)\d{2}(?:[-/]\d{1,2}[-/]\d{1,2})?"
+    r"(?<!\S)(?P<prefix>(?:in|on)\s+)?\(?(?:"
+    rf"{_YEAR}[-/]\d{{1,2}}[-/]\d{{1,2}}|(?P<year>{_YEAR})"
     rf"|(?:{_MONTH}\s+\d{{1,2}}|\d{{1,2}}\s+{_MONTH})(?:,?\s+\d{{4}})?"
     r")\)?[,:.!]?(?=\s|$)", re.I,
 )
@@ -135,9 +140,27 @@ def _story_tokens(text: str) -> set[str]:
     }
 
 
+def _report_editions(title: str):
+    for pattern in _REPORT_EDITIONS:
+        yield from pattern.finditer(title)
+
+
 def _comparison_title(title: str) -> str:
     """Ignore calendar labels without changing the displayed or stored headline."""
-    return " ".join(_CALENDAR_LABEL_RE.sub("", title or "").lower().split())
+    title = title or ""
+    if not _CALENDAR_LABEL_RE.search(title):
+        return " ".join(title.lower().split())
+
+    # Match positions, not values: the same year can also occur in a date label.
+    editions = {m.start(1) for m in _VERSION_RE.finditer(title)}
+    editions.update(m.start(1) for m in _report_editions(title))
+
+    def strip_label(match: re.Match) -> str:
+        if not match["prefix"] and match.start("year") in editions:
+            return match.group()
+        return ""
+
+    return " ".join(_CALENDAR_LABEL_RE.sub(strip_label, title).lower().split())
 
 
 def _primary_organizations(title: str) -> set[str]:
@@ -205,6 +228,10 @@ def _distinct_development(candidate_title: str, published_title: str) -> bool:
     candidate_versions = set(_VERSION_RE.findall(candidate_action))
     published_versions = set(_VERSION_RE.findall(published_action))
     if candidate_versions and published_versions and candidate_versions != published_versions:
+        return True
+    candidate_years = {m[1] for m in _report_editions(candidate_action)}
+    published_years = {m[1] for m in _report_editions(published_action)}
+    if candidate_years and published_years and candidate_years != published_years:
         return True
     # Keep numbered reports and changed amounts when only the figures differ.
     if (candidate_action != published_action
