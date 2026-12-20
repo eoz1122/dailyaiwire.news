@@ -228,6 +228,46 @@ def test_venturebeat_cooldown_survives_restart_without_losing_progress(rss, monk
     assert VB in rss.requests
 
 
+@pytest.mark.parametrize("existing", [False, True], ids=["first-scan", "existing-checkpoint"])
+def test_venturebeat_429_survives_failed_processing_without_committing_progress(rss, monkeypatch, existing):
+    from fetcher.db_init import FeedScan
+
+    start = rss.now.replace(tzinfo=None) - timedelta(hours=24)
+    starts = iter(start + timedelta(hours=h) for h in (0, 23, 24))
+    monkeypatch.setattr(fetcher, "FeedScan", lambda: FeedScan(next(starts)))
+    other = "https://example.invalid/other"
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)", [("Other", other), ("VentureBeat", VB)])
+    fallback = start - timedelta(hours=6)
+    rss.db.execute("UPDATE metadata SET value=? WHERE key='last_scan_timestamp'", (fallback.isoformat(),))
+    previous = start - timedelta(hours=9) if existing else fallback
+    if existing:
+        key = "rss_scan:" + hashlib.sha256(VB.encode()).hexdigest()
+        rss.db.execute("INSERT INTO metadata VALUES (?, ?)", (key, previous.isoformat()))
+    before = dict(rss.db.execute("SELECT key, value FROM metadata"))
+    rss.responses[other] = _rss_item("Pending", rss.now - timedelta(hours=25))
+    rss.responses[VB] = _http_error(429)
+
+    def interrupt(*args):
+        raise RuntimeError("interrupted after 429")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fetcher, "_process_candidates", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted after 429"):
+            rss.run()
+    assert VB in rss.requests
+    assert dict(rss.db.execute("SELECT key, value FROM metadata")) == {
+        **before, "rss_cooldown:venturebeat_429": start.isoformat(),
+    }
+
+    rss.responses[VB] = _rss_item("Recovered", rss.now - timedelta(hours=26))
+    assert rss.run() == ["Pending"]
+    assert rss.requests == [other]
+    assert _checkpoint(rss, VB) == previous
+    assert rss.run() == ["Recovered"]
+    assert VB in rss.requests
+    assert _checkpoint(rss, VB) == start + timedelta(hours=24)
+
+
 def test_venturebeat_only_cools_down_on_429(rss):
     rss.db.execute("INSERT INTO sources VALUES ('VentureBeat', ?, 1)", (VB,))
     rss.responses[VB] = _http_error(502)

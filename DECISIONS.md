@@ -1,6 +1,14 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-20T13:59:13Z - Persist VentureBeat cooldown independently
+
+Commit only the VentureBeat 429 marker immediately in its own SQLite
+transaction. A later ingestion failure must not undo the cooldown or
+advance any feed or global article checkpoint. Keep the existing 24-hour
+interval from scan start. No migration is required. Reverting this change
+returns the marker to the end-of-cycle transaction.
+
 ## 2026-12-20T12:48:07Z - Handle HNRSS outages and VentureBeat challenges
 
 Keep the configured Hacker News AI RSS feed primary. After its retries fail

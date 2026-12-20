@@ -305,6 +305,14 @@ class FeedScan:
     started_at: datetime = field(default_factory=datetime.utcnow)
     checkpoints: dict[str, datetime] = field(default_factory=dict)
 
+    def record_cooldown(self, key: str) -> None:
+        """Persist the rate limit even if article processing later fails."""
+        with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+                (key, self.started_at.isoformat()),
+            )
+
     def cooling_down(self, conn, key: str, duration: timedelta) -> bool:
         row = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
         if not row:

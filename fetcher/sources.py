@@ -990,7 +990,7 @@ def fetch_all_sources(*, metrics=None, scan: FeedScan | None = None) -> List[Dic
                 source_health["connection_errors"] += 1
                 status = getattr(getattr(req_err, "response", None), "status_code", None)
                 if venturebeat and scan is not None and status == 429:
-                    scan.checkpoints[_VENTUREBEAT_429] = scan.started_at
+                    scan.record_cooldown(_VENTUREBEAT_429)
                     logger.warning("VentureBeat returned HTTP 429; cooling down for 24 hours.")
                     continue
                 if not (source_name == "Hacker News (AI)" and url == HN_FEED and transient_failure(req_err)):
