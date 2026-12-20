@@ -305,6 +305,13 @@ class FeedScan:
     started_at: datetime = field(default_factory=datetime.utcnow)
     checkpoints: dict[str, datetime] = field(default_factory=dict)
 
+    def cooling_down(self, conn, key: str, duration: timedelta) -> bool:
+        row = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return False
+        cutoff = self.started_at - duration
+        return _scan_timestamp(row[0], now=self.started_at, default=cutoff, scope="cooldown") > cutoff
+
     def begin(self, conn, url: str, fallback: datetime) -> tuple[str, datetime]:
         # Feed URLs may include credentials. Never persist them in metadata.
         key = "rss_scan:" + hashlib.sha256(url.encode()).hexdigest()
