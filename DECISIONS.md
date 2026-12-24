@@ -1,6 +1,43 @@
 # DECISIONS.md — Daily AI Wire News
 # Architectural Decision Log
 
+## 2026-12-20T13:59:13Z - Persist VentureBeat cooldown independently
+
+Commit only the VentureBeat 429 marker immediately in its own SQLite
+transaction. A later ingestion failure must not undo the cooldown or
+advance any feed or global article checkpoint. Keep the existing 24-hour
+interval from scan start. No migration is required. Reverting this change
+returns the marker to the end-of-cycle transaction.
+
+## 2026-12-20T12:48:07Z - Handle HNRSS outages and VentureBeat challenges
+
+Keep the configured Hacker News AI RSS feed primary. After its retries fail
+with a timeout, connection error or 5xx, request at most one page of 50
+stories per title query (AI and LLM) from Algolia. Pass external links
+through normal ingestion filters. A keyword search cannot represent the
+entire RSS feed, so it gets a separate checkpoint. Do not advance it on
+partial, malformed, empty or failed responses. This bounded fallback may
+miss older stories during prolonged outages.
+
+After a VentureBeat feed 429, persist the scan start separately and wait
+24 hours before the next scheduled attempt. Do not advance the feed cursor
+or try to bypass a publisher challenge. Both changes use the existing
+metadata transaction and 48-hour recovery limit.
+
+Revert this commit to restore RSS-only ingestion and polling every cycle.
+The extra metadata keys are ignored by the previous code. No migration.
+
+## 2026-12-20T00:39:50+01:00 - Recover invalid RSS checkpoints
+
+Normalize valid offsets to UTC. Treat malformed, null, overflowing and future
+checkpoints as unusable, and log only their scope. A damaged feed gets the
+bounded 48-hour recovery window, not the global timestamp, which can be newer
+than missed articles. An invalid global checkpoint uses the existing 24-hour
+default without overriding valid feed checkpoints. Keep writes in the normal
+ingestion transaction and do not suppress database failures.
+
+Revert this change to restore the previous parser. There is no schema change.
+
 ## 2026-12-19T20:52:08+01:00 - Combined arXiv RSS and feed recovery
 
 Combine enabled arXiv RSS categories into one sorted HTTPS request to

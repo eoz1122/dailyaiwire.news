@@ -26,6 +26,7 @@ import ai_config
 from services.story_dedup import canonical_research_paper_id, has_distinct_development, likely_same_story
 from db import DB_PATH
 from fetcher.db_init import FeedScan, get_last_scan_timestamp, get_recent_published_titles, log_processing_attempt
+from fetcher.hn_fallback import HN_FEED, algolia_entries, transient_failure
 from fetcher.spam import is_spam, is_ignored_source
 from fetcher.source_dates import parse_source_published_at
 from services.ai_gateway import AIGateway, log_budget_usage
@@ -111,6 +112,8 @@ _SOURCE_FEED_REPAIRS = {
 
 # Some sources are handled by dedicated extractors and should not be fetched as raw RSS feeds.
 _SPECIAL_SOURCE_HANDLERS = {"Meta AI (FAIR)", "Papers with Code"}
+_VENTUREBEAT_FEED = "https://venturebeat.com/category/ai/feed/"
+_VENTUREBEAT_429 = "rss_cooldown:venturebeat_429"
 
 
 def _ensure_repo_quality_cache_schema(conn: sqlite3.Connection) -> None:
@@ -948,9 +951,15 @@ def fetch_all_sources(*, metrics=None, scan: FeedScan | None = None) -> List[Dic
             continue
 
         combined = bool(arxiv_labels) and _ARXIV_RSS.fullmatch(url) is not None
+        venturebeat = url == _VENTUREBEAT_FEED
         last_scan = fallback
         if scan is not None:
             key, last_scan = scan.begin(quality_conn, url, fallback)
+            if venturebeat and scan.cooling_down(quality_conn, _VENTUREBEAT_429, timedelta(hours=24)):
+                logger.info("Skipping VentureBeat during its 24-hour HTTP 429 cooldown.")
+                continue
+        using_algolia = False
+        complete = True
         logger.info("Fetching from %s since %s", source_name, last_scan.isoformat())
         try:
             headers = {
@@ -978,11 +987,24 @@ def fetch_all_sources(*, metrics=None, scan: FeedScan | None = None) -> List[Dic
                     source_health["non_feed"] += 1
                     continue
             except Exception as req_err:
-                logger.warning("   ⚠️ Connection error for %s: %s", source_name, req_err)
                 source_health["connection_errors"] += 1
-                continue
-
-            entries = feed.entries[:30] if source_name == "Google News" else feed.entries
+                status = getattr(getattr(req_err, "response", None), "status_code", None)
+                if venturebeat and scan is not None and status == 429:
+                    scan.record_cooldown(_VENTUREBEAT_429)
+                    logger.warning("VentureBeat returned HTTP 429; cooling down for 24 hours.")
+                    continue
+                if not (source_name == "Hacker News (AI)" and url == HN_FEED and transient_failure(req_err)):
+                    logger.warning("Connection error for %s: %s", source_name, req_err)
+                    continue
+                # The narrower title search must never advance the primary RSS cursor.
+                using_algolia = True
+                if scan is not None:
+                    key, previous = scan.begin(quality_conn, "algolia:" + url, last_scan)
+                    last_scan = max(previous, last_scan)
+                logger.info("HNRSS unavailable; searching Algolia for AI and LLM stories.")
+                entries, complete = algolia_entries(last_scan, scan.started_at if scan else datetime.utcnow())
+            else:
+                entries = feed.entries[:30] if source_name == "Google News" else feed.entries
             if not entries:
                 source_health["empty_feed"] += 1
 
@@ -1011,8 +1033,8 @@ def fetch_all_sources(*, metrics=None, scan: FeedScan | None = None) -> List[Dic
                     existing_urls,
                     known_research_ids,
                 ):
-                    # The combined RSS response already contains every paper.
-                    if not combined:
+                    # Batch responses need no per-entry wait unless we query GitHub.
+                    if not combined and (not using_algolia or _extract_github_repo(link)):
                         time.sleep(4)  # Rate Limit Safety
                     # SMART SOURCE DISCOVERY
                     real_source = source_name
@@ -1090,7 +1112,7 @@ def fetch_all_sources(*, metrics=None, scan: FeedScan | None = None) -> List[Dic
                     _remember_research_paper(link, known_research_ids)
                     added_count += 1
 
-            if scan is not None and has_dated_entries:
+            if scan is not None and complete and has_dated_entries:
                 scan.checkpoints[key] = scan.started_at
             source_health["added"] += added_count
             logger.info("Feed entries: %d found, %d new, %d old or undated.", len(entries), added_count, skipped_count)

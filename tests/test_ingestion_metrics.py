@@ -1,4 +1,5 @@
 """Exercise the actual ingestion boundaries with local, synthetic data only."""
+import hashlib
 import sqlite3
 import sys
 from contextlib import closing
@@ -11,6 +12,7 @@ import pytest
 import db
 import fetcher
 from fetcher import ai_processor, sources
+from fetcher.sources import _fetch_feed_response
 from services import lead_extractor
 
 
@@ -65,6 +67,213 @@ def rss(cycle, monkeypatch):
     monkeypatch.setattr(sources, "filter_high_signal_headlines", capture)
     return SimpleNamespace(db=cycle, requests=requests, seen=seen, responses=responses,
                            now=now, run=run, sleeps=sleeps)
+
+
+HN = "https://hnrss.org/newest?q=AI+OR+LLM"
+VB = "https://venturebeat.com/category/ai/feed/"
+
+
+def _http_error(status):
+    response = sources.requests.Response()
+    response.status_code = status
+    return sources.requests.HTTPError(response=response)
+
+
+def _checkpoint(rss, url):
+    key = "rss_scan:" + hashlib.sha256(url.encode()).hexdigest()
+    row = rss.db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+    return datetime.fromisoformat(row[0])
+
+
+@pytest.fixture
+def hn(rss, monkeypatch):
+    rss.db.execute("INSERT INTO sources VALUES ('Hacker News (AI)', ?, 1)", (HN,))
+    rss.responses[HN] = _http_error(502)
+    calls = []
+
+    def hit(slug, hours=1):
+        return {"title": "Synthetic AI " + slug, "url": "https://example.invalid/" + slug,
+                "created_at_i": int((rss.now - timedelta(hours=hours)).timestamp())}
+
+    results = {q: {"hits": [hit("news")], "nbPages": 1, "nbHits": 1} for q in ("AI", "LLM")}
+
+    def get(url, *, params, timeout, allow_redirects, headers):
+        calls.append((url, params, timeout, allow_redirects))
+        data = results[params["query"]]
+        if isinstance(data, Exception):
+            raise data
+        return SimpleNamespace(status_code=200, json=lambda: data)
+
+    monkeypatch.setattr(sources.requests, "get", get)
+    return SimpleNamespace(calls=calls, hit=hit, results=results)
+
+
+def test_hn_fallback_preserves_primary_progress_and_filters(rss, hn, monkeypatch):
+    monkeypatch.setattr(sources, "_fetch_github_repo_stars_api", lambda *args: 1)
+    hits = [hn.hit("news"), hn.hit("old", 8), hn.hit("future", -2),
+            dict(hn.hit("repo"), url="https://github.com/synthetic/tiny"),
+            dict(hn.hit("bad"), url="javascript:invalid"),
+            dict(hn.hit("text"), url=None), dict(hn.hit("noise"), title="Synthetic train")]
+    hn.results["AI"].update(hits=hits, nbHits=len(hits))
+    assert rss.run() == ["AI news"]
+    assert rss.seen[0]["source"] == "Example"
+    assert rss.seen[0]["published"] == (rss.now - timedelta(hours=1)).replace(tzinfo=None).isoformat()
+    assert [params["query"] for _, params, *_ in hn.calls] == ["AI", "LLM"]
+    for url, params, timeout, redirects in hn.calls:
+        assert url == "https://hn.algolia.com/api/v1/search_by_date"
+        assert params["tags"] == "story" and params["restrictSearchableAttributes"] == "title"
+        assert "created_at_i>" in params["numericFilters"] and "created_at_i<=" in params["numericFilters"]
+        assert 0 < timeout <= 10 and not redirects and params["hitsPerPage"] <= 50
+    assert _checkpoint(rss, HN) == rss.now.replace(tzinfo=None) - timedelta(hours=6)
+    assert rss.run() == []
+    rss.responses[HN] = _rss_item("Primary only", rss.now - timedelta(hours=2))
+    hn.calls.clear()
+    assert rss.run() == ["Primary only"]
+    assert not hn.calls
+
+
+@pytest.mark.parametrize("failure", [sources.requests.Timeout(), _http_error(503)])
+def test_hn_fallback_transient_failures(rss, hn, failure):
+    rss.responses[HN] = failure
+    assert rss.run() == ["AI news"]
+
+
+@pytest.mark.parametrize("bad", [
+    sources.requests.Timeout(), {"hits": None}, {"hits": [], "nbHits": 1, "nbPages": 2},
+    {"hits": [{"created_at_i": "bad"}], "nbHits": 1, "nbPages": 1},
+])
+def test_hn_fallback_incomplete_results_do_not_lose_window(rss, hn, bad):
+    rss.db.execute("INSERT INTO sources VALUES ('Other','https://example.invalid/good',1)")
+    rss.responses["https://example.invalid/good"] = _rss_item("Other", rss.now - timedelta(hours=1))
+    hn.results["LLM"] = bad
+    assert "Other" in rss.run()
+    hn.results["LLM"] = hn.results["AI"]
+    assert rss.run() == ["AI news"]
+
+
+def test_hn_fallback_not_used_for_rate_limit_or_different_query(rss, hn):
+    rss.responses[HN] = _http_error(429)
+    assert rss.run() == []
+    rss.db.execute("UPDATE sources SET url=?", (HN + "s",))
+    rss.responses[HN + "s"] = _http_error(502)
+    assert rss.run() == []
+    assert not hn.calls
+
+
+@pytest.mark.parametrize("retry_success", [True, False])
+def test_hn_fallback_only_after_primary_retries(rss, hn, monkeypatch, retry_success):
+    algolia = sources.requests.get
+    order = []
+
+    def request(url, **kwargs):
+        order.append(url)
+        if url != HN:
+            return algolia(url, **kwargs)
+        if len(order) == 1 or not retry_success:
+            raise _http_error(502)
+        item = _rss_item("Primary", rss.now - timedelta(hours=1))
+        return SimpleNamespace(raise_for_status=lambda: None,
+                               headers={"content-type": "application/rss+xml"},
+                               content=f'<rss version="2.0"><channel>{item}</channel></rss>'.encode())
+
+    monkeypatch.setattr(sources, "_fetch_feed_response", _fetch_feed_response)
+    monkeypatch.setattr(sources.requests, "get", request)
+    assert rss.run() == (["Primary"] if retry_success else ["AI news"])
+    assert order == [HN, HN] + ([] if retry_success else ["https://hn.algolia.com/api/v1/search_by_date"] * 2)
+
+
+def test_hn_interrupted_save_replays_fallback(rss, hn, monkeypatch):
+    def interrupt(*args):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fetcher, "_process_candidates", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            rss.run()
+    assert rss.db.execute("SELECT COUNT(*) FROM metadata WHERE key LIKE 'rss_scan:%'").fetchone()[0] == 0
+    assert rss.run() == ["AI news"]
+
+
+def test_hn_text_only_submission_does_not_discard_external_links(rss, hn):
+    hn.results["LLM"]["hits"][0].pop("url")
+    assert rss.run() == ["AI news"]
+
+
+def test_venturebeat_damaged_cooldown_does_not_block_recovery(rss):
+    rss.db.execute("INSERT INTO sources VALUES ('VentureBeat', ?, 1)", (VB,))
+    rss.responses[VB] = _http_error(429)
+    assert rss.run() == []
+    rss.db.execute("UPDATE metadata SET value='invalid' WHERE key LIKE 'rss_cooldown:%'")
+    rss.responses[VB] = _rss_item("Current", rss.now - timedelta(hours=1))
+    assert rss.run() == ["Current"]
+
+
+def test_venturebeat_cooldown_survives_restart_without_losing_progress(rss, monkeypatch):
+    from fetcher.db_init import FeedScan
+
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)",
+                       [("VentureBeat", VB), ("Other", "https://example.invalid/good")])
+    start = rss.now.replace(tzinfo=None)
+    starts = iter(start + timedelta(hours=h) for h in (0, 23, 24, 25))
+    monkeypatch.setattr(fetcher, "FeedScan", lambda: FeedScan(next(starts)))
+    rss.responses[VB] = _http_error(429)
+    assert rss.run() == []
+    assert VB in rss.requests
+    rss.responses[VB] = _rss_item("Missed", rss.now - timedelta(hours=1))
+    assert rss.run() == []
+    assert rss.requests == ["https://example.invalid/good"]
+    assert _checkpoint(rss, VB) == start - timedelta(hours=6)
+    assert rss.run() == ["Missed"]
+    assert rss.run() == []
+    assert VB in rss.requests
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["first-scan", "existing-checkpoint"])
+def test_venturebeat_429_survives_failed_processing_without_committing_progress(rss, monkeypatch, existing):
+    from fetcher.db_init import FeedScan
+
+    start = rss.now.replace(tzinfo=None) - timedelta(hours=24)
+    starts = iter(start + timedelta(hours=h) for h in (0, 23, 24))
+    monkeypatch.setattr(fetcher, "FeedScan", lambda: FeedScan(next(starts)))
+    other = "https://example.invalid/other"
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)", [("Other", other), ("VentureBeat", VB)])
+    fallback = start - timedelta(hours=6)
+    rss.db.execute("UPDATE metadata SET value=? WHERE key='last_scan_timestamp'", (fallback.isoformat(),))
+    previous = start - timedelta(hours=9) if existing else fallback
+    if existing:
+        key = "rss_scan:" + hashlib.sha256(VB.encode()).hexdigest()
+        rss.db.execute("INSERT INTO metadata VALUES (?, ?)", (key, previous.isoformat()))
+    before = dict(rss.db.execute("SELECT key, value FROM metadata"))
+    rss.responses[other] = _rss_item("Pending", rss.now - timedelta(hours=25))
+    rss.responses[VB] = _http_error(429)
+
+    def interrupt(*args):
+        raise RuntimeError("interrupted after 429")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fetcher, "_process_candidates", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted after 429"):
+            rss.run()
+    assert VB in rss.requests
+    assert dict(rss.db.execute("SELECT key, value FROM metadata")) == {
+        **before, "rss_cooldown:venturebeat_429": start.isoformat(),
+    }
+
+    rss.responses[VB] = _rss_item("Recovered", rss.now - timedelta(hours=26))
+    assert rss.run() == ["Pending"]
+    assert rss.requests == [other]
+    assert _checkpoint(rss, VB) == previous
+    assert rss.run() == ["Recovered"]
+    assert VB in rss.requests
+    assert _checkpoint(rss, VB) == start + timedelta(hours=24)
+
+
+def test_venturebeat_only_cools_down_on_429(rss):
+    rss.db.execute("INSERT INTO sources VALUES ('VentureBeat', ?, 1)", (VB,))
+    rss.responses[VB] = _http_error(502)
+    assert rss.run() == []
+    rss.responses[VB] = _rss_item("Current", rss.now - timedelta(hours=1))
+    assert rss.run() == ["Current"]
 
 
 def test_arxiv_one_request_preserves_labels_and_deduplicates_cross_lists(rss):
@@ -132,6 +341,65 @@ def test_feed_recovers_from_last_success_not_latest_global_scan(rss, monkeypatch
     assert rss.run() == []
     rss.responses[url] = first + _rss_item("Missed", rss.now - timedelta(hours=4))
     assert rss.run() == ["Missed"]
+    assert rss.run() == []
+
+
+@pytest.mark.parametrize("bad_stamp", [
+    "not-a-timestamp", None, b"not-text", "0001-01-01T00:00:00+01:00",
+    "9999-12-31T23:59:59-01:00", "9999-01-01T00:00:00",
+])
+def test_invalid_feed_checkpoint_is_isolated_and_repaired(rss, caplog, bad_stamp):
+    damaged = "https://example.invalid/a?key=private-value"
+    healthy = "https://example.invalid/b"
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)", [("A", damaged), ("B", healthy)])
+    key = "rss_scan:" + hashlib.sha256(damaged.encode()).hexdigest()
+    rss.db.execute("INSERT INTO metadata VALUES (?, ?)", (key, bad_stamp))
+    rss.responses[damaged] = (
+        _rss_item("Stale", rss.now - timedelta(hours=49)) +
+        _rss_item("Recovered", rss.now - timedelta(hours=47))
+    )
+    rss.responses[healthy] = (
+        _rss_item("AlreadySeen", rss.now - timedelta(hours=9)) +
+        _rss_item("New", rss.now - timedelta(hours=1))
+    )
+    assert rss.run() == ["Recovered", "New"]
+    assert rss.requests == [damaged, healthy]
+    assert "Invalid RSS checkpoint" in caplog.text
+    assert "private-value" not in caplog.text
+    assert "not-a-timestamp" not in caplog.text
+    saved = rss.db.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()[0]
+    assert datetime.fromisoformat(saved) >= rss.now.replace(tzinfo=None)
+    assert rss.run() == []
+
+
+@pytest.mark.parametrize("bad_stamp", ["invalid-global", None, "0001-01-01T00:00:00+01:00",
+                                       "9999-01-01T00:00:00"])
+def test_invalid_global_checkpoint_preserves_valid_feed_offsets(rss, bad_stamp, caplog):
+    first, second = "https://example.invalid/first", "https://example.invalid/second"
+    rss.db.executemany("INSERT INTO sources VALUES (?, ?, 1)", [("A", first), ("B", second)])
+    rss.db.execute("UPDATE metadata SET value = ?", (bad_stamp,))
+    key = "rss_scan:" + hashlib.sha256(first.encode()).hexdigest()
+    valid = (rss.now - timedelta(hours=30)).astimezone(timezone(timedelta(hours=3)))
+    rss.db.execute("INSERT INTO metadata VALUES (?, ?)", (key, valid.isoformat()))
+    rss.responses[first] = _rss_item("FromOffset", rss.now - timedelta(hours=29))
+    rss.responses[second] = (
+        _rss_item("TooOld", rss.now - timedelta(hours=25)) +
+        _rss_item("Default", rss.now - timedelta(hours=23))
+    )
+    assert rss.run() == ["FromOffset", "Default"]
+    assert "invalid-global" not in caplog.text
+    assert rss.run() == []
+
+
+def test_invalid_feed_checkpoint_does_not_advance_on_outage(rss):
+    url = "https://example.invalid/interrupted"
+    rss.db.execute("INSERT INTO sources VALUES ('A', ?, 1)", (url,))
+    key = "rss_scan:" + hashlib.sha256(url.encode()).hexdigest()
+    rss.db.execute("INSERT INTO metadata VALUES (?, 'broken')", (key,))
+    rss.responses[url] = RuntimeError("HTTP 403")
+    assert rss.run() == []
+    rss.responses[url] = _rss_item("AfterOutage", rss.now - timedelta(hours=36))
+    assert rss.run() == ["AfterOutage"]
     assert rss.run() == []
 
 
