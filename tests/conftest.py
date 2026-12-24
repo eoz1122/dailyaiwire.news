@@ -241,6 +241,9 @@ def _patch_db(tmp_path_factory):
         '{"intensity": "standard", "sentiment_pallet": "techno-optimist", "component_triggers": []}'
     ))
 
+    # Existing tracking smoke and deduplication tests play the first story.
+    conn.execute("UPDATE articles SET audio_male = '/audio/test.mp3' WHERE slug = 'test-article-slug'")
+
     # Seed a second test article WITH a mermaid diagram for DeepDiagram tests
     conn.execute('''
         INSERT INTO articles (slug, title, image, category, gist, why_it_matters,

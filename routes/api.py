@@ -218,7 +218,9 @@ def track_audio_play(id):
         _ensure_audio_play_events_table(conn)
 
         article = conn.execute(
-            'SELECT id FROM articles WHERE id = ? LIMIT 1',
+            '''SELECT id FROM articles WHERE id = ? AND is_published = 1
+               AND (COALESCE(TRIM(audio_male), '') != ''
+                    OR COALESCE(TRIM(audio_female), '') != '') LIMIT 1''',
             (id,),
         ).fetchone()
         if not article:

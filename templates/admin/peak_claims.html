@@ -1,0 +1,18 @@
+{% extends "admin/base_admin.html" %}
+{% block title %}Peak claim review | DailyAIWire{% endblock %}
+{% block admin_content %}
+<h1 class="text-2xl font-black">Missing “up to” qualifiers</h1>
+<p>Observation only. A matching number may refer to a different metric. Nothing here changes or holds a draft.</p>
+{% if pilot.status == "unavailable" %}
+<p role="alert">Pilot data unavailable. Publishing is unaffected.</p>
+{% else %}
+<p class="my-4"><strong>{{ pilot.status|capitalize }}</strong> · {{ pilot.count }} / {{ pilot.limit }} new drafts · {{ pilot.flags|length }} flagged · {{ pilot.missing }} without complete source coverage</p>
+{% if pilot.status == "incomplete" %}<p role="alert">Capture was interrupted. Later drafts will not replace missed ones.</p>{% endif %}
+{% for row in pilot.flags %}
+<article class="glass-card p-4 mb-4" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:1rem;overflow-wrap:anywhere">
+    <div><h2 class="text-xs font-bold uppercase">Draft headline</h2><p>{{ row.headline }}</p></div>
+    <div><h2 class="text-xs font-bold uppercase">Source sentence</h2><p>{{ row.evidence }}</p></div>
+</article>
+{% else %}<p>No flagged pairs recorded.</p>{% endfor %}
+{% endif %}
+{% endblock %}

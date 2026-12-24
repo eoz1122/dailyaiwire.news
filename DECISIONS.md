@@ -3548,3 +3548,20 @@ brand damage.
 **Rollback**:
 - Remove only the targeted-engagement section from the Instagram automation
   prompt. Publishing and the weekly growth review remain unchanged.
+
+## 2026-12-24T02:38:35+00:00 | Reconcile the deployed peak pilot and audio guard
+
+Bring the live missing-qualifier pilot and audio-play eligibility check into
+canonical Git without deploying, starting or resetting a pilot. The fetcher
+observes only successful new drafts using the matched article's source text,
+excluding appended research. Evidence is advisory, private to authenticated
+admins, and stored outside the article database. A capture failure pauses the
+100-draft observation without changing the draft or blocking publishing.
+
+Only published articles with a nonblank audio track may record a play. Count,
+deduplication and bot classification behavior are unchanged on eligible rows.
+
+The pilot sidecar still needs explicit initial activation with
+`python -m services.peak_pilot start`. It refuses to overwrite an existing
+sidecar. Preserve it when reverting the scoped Git changes; this reconciliation
+does not touch the live sidecar, services or environment.
