@@ -1174,10 +1174,18 @@ def test_triage_falls_back_after_two_invalid_decision_sets(monkeypatch):
 
 def test_process_batch_retries_duplicate_analysis_ids_and_restores_source_batch_ids(monkeypatch):
     monkeypatch.setattr(ai_config, "ARTICLE_THINKING_BUDGET", 2048)
+    from services import peak_pilot
     from services.fetcher_metrics import FetcherCycleMetrics
 
     metrics = FetcherCycleMetrics()
     analysis_calls = []
+    observed = []
+
+    def broken_observer(url, headline, source):
+        observed.append((url, headline, source))
+        raise OSError("pilot offline")
+
+    monkeypatch.setattr(peak_pilot, "observe", broken_observer)
 
     def analysis(batch_id, headline):
         return ai_processor.ArticleAnalysis(
@@ -1272,6 +1280,10 @@ def test_process_batch_retries_duplicate_analysis_ids_and_restores_source_batch_
     assert "ARTICLE ID: 2" not in analysis_calls[0]
     assert [article["batch_id"] for article in result] == [1, 2]
     assert result[0]["source_content_hash"] != result[1]["source_content_hash"]
+    assert [(url, headline) for url, headline, _ in observed] == [
+        ("https://example.com/1", "Security Story"), ("https://example.com/2", "Policy Story")
+    ]
+    assert all(source == f"Source material for {url}. " * 30 for url, _, source in observed)
 
 
 def test_process_batch_records_insufficient_analysis_without_marking_success(monkeypatch):

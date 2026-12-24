@@ -301,6 +301,7 @@ def process_batch(batch: List[Dict], *, metrics=None):
             {
                 "batch_id": idx,
                 "item": item,
+                "peak_source": content,
                 "source_excerpt": triage_context,
                 "analysis_context": f"{analysis_context}{research_block}",
                 "analysis_input": (
@@ -396,6 +397,12 @@ def process_batch(batch: List[Dict], *, metrics=None):
                             art["batch_id"] = matched_record["source_batch_id"]
                             art['source_content_hash'] = item_ref.get('source_content_hash')
                             art['ai_model_used'] = item_ref.get('ai_model_used', model_name)
+                            if art.get("status") == "SUCCESS":
+                                try:
+                                    from services.peak_pilot import observe
+                                    observe(item_ref["link"], art["headline"], matched_record["peak_source"])
+                                except Exception:
+                                    logger.exception("Peak pilot unavailable; draft unchanged")
                             if art.get('status') == "INSUFFICIENT_DATA":
                                 log_processing_attempt(item_ref['link'], status="INSUFFICIENT_DATA")
 

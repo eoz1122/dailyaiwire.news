@@ -1,6 +1,7 @@
 {% extends "admin/base_admin.html" %}
 
 {% block admin_content %}
+<p class="mb-4"><a class="text-blue-700 underline" href="{{ url_for('admin_core.peak_claims') }}">Review missing &ldquo;up to&rdquo; qualifiers</a></p>
 
 {# ── Sort helper macro ── #}
 {% macro sort_link(col, label) %}

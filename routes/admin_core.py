@@ -44,6 +44,13 @@ def _save_uploaded_file(file_storage, save_dir, new_filename, allowed_extensions
     return secure_name
 
 
+@admin_core_bp.get('/admin/peak-claims')
+@login_required
+def peak_claims():
+    from services.peak_pilot import report
+    return render_template('admin/peak_claims.html', pilot=report())
+
+
 @admin_core_bp.route('/admin/edit/<int:id>', methods=['GET', 'POST'])
 @login_required
 def admin_edit_article(id):
